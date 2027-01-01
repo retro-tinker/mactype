@@ -181,6 +181,14 @@ jobs:
           cl /nologo /utf-8 /std:c++17 /O2 /EHsc /MT /W4 /DUNICODE /D_UNICODE mactype\tools\t01\t01.cpp ^
             /Fo:out\t01\ /Fe:out\t01\t01.exe /link gdi32.lib user32.lib advapi32.lib dbghelp.lib || exit /b 1
 
+      - name: Disassemble the crash site (throwaway)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set VSPATH=%%i
+          call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          dumpbin /nologo /disasm "%HEAD_DLL%" > out\dis.txt
+          powershell -NoProfile -Command "$t=Get-Content out\dis.txt; $n=($t | Select-String -Pattern '^\?FreeTypeDrawBitmapPixelModeLCD@|^\S*FreeTypeDrawBitmapPixelModeLCD@' | Select-Object -First 1).LineNumber; if($n){$t[($n-1)..($n+420)] | ForEach-Object { 'DIS ' + $_ }}"
+
       # ---------- 日本語フォントの確認 ----------
       # ランナーに日本語フォントがなければ（または手動実行で指定したら）、SIL OFL 1.1 の M PLUS 1p を
       # 固定のコミットから取り、SHA-256 を確かめてから AddFontResourceEx(FR_PRIVATE) で読ませる。
@@ -222,7 +230,7 @@ jobs:
           $fontArgs = if ($env:T01_FONT_ARGS) { $env:T01_FONT_ARGS.Split('|') } else { @() }
           & "$root\mactype\tools\t01\speed-p05.ps1" -Tool "$root\out\t01\t01.exe" `
             -BaseDll $env:BASE_DLL -HeadDll $env:HEAD_DLL -OutDir "$root\out\result" -FontArgs $fontArgs `
-            -Runs 20
+            -Runs 60
           exit $LASTEXITCODE
 
       - name: Upload results

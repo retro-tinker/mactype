@@ -134,6 +134,8 @@ static std::string Hex(uint64_t v)
 
 static std::wstring g_symPath;   // PDB を探すフォルダ（DLL の置き場所）
 static volatile LONG g_crashing = 0;
+static volatile LONG g_round = -1;      // 使い捨て: 落ちたのが何周目か
+static ULONGLONG g_mtStart = 0;
 
 // 落ちたスレッドの呼び出し履歴を、PDB があれば関数名と行番号つきで出す
 static void PrintStack(const CONTEXT* ctxIn)
@@ -212,6 +214,23 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
 		printf("  access violation: %s address %p\n",
 			er->ExceptionInformation[0] == 0 ? "read" : (er->ExceptionInformation[0] == 1 ? "write" : "execute"),
 			(void*)er->ExceptionInformation[1]);
+	{	// 使い捨て: レジスタと、落ちた場所
+		const CONTEXT* c = ep->ContextRecord;
+		printf("  round %ld, %llu ms after the threads started\n", g_round, GetTickCount64() - g_mtStart);
+#ifdef _WIN64
+		printf("  REG rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  REG rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n  REG r8=%016llx r9=%016llx r10=%016llx r11=%016llx\n  REG r12=%016llx r13=%016llx r14=%016llx r15=%016llx\n",
+			c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp, c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
+		const ULONG_PTR sp = c->Rsp;
+#else
+		printf("  REG eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx esp=%08lx\n",
+			c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+		const ULONG_PTR sp = c->Esp;
+#endif
+		for (int i = 0; i < 40; i += 4) {
+			const ULONG_PTR* q = (const ULONG_PTR*)sp + i;
+			printf("  STK +%03x %p %p %p %p\n", (unsigned)(i * sizeof(void*)), (void*)q[0], (void*)q[1], (void*)q[2], (void*)q[3]);
+		}
+	}
 	fflush(stdout);
 	PrintStack(ep->ContextRecord);
 	if (g_out) {
@@ -838,10 +857,12 @@ int wmain(int argc, wchar_t** argv)
 				k.h = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine) * (-k.height + 6) + 20;
 				for (int r = 0; r < rounds; ++r) {
 					if (same) bar.Wait();
+					if (t == 0) g_round = r;
 					draw[t] += DrawCase(k, *cs.Get(k.w, k.h)).drawMs;
 				}
 			};
 			const LONG a0 = adds ? *adds : 0;
+			g_mtStart = GetTickCount64();
 			const double t0 = NowMs();
 			std::vector<std::thread> ths;
 			for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
