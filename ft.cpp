@@ -1862,8 +1862,7 @@ BOOL ForEachGetGlyphFT(FreeTypeDrawInfo& FTInfo, LPCTSTR lpString, int cbString,
 		{
 			// S-01: hold CS_FONTCACHE from the cache lookup until the glyph is ref-copied, so that AddCharData /
 			// AddGlyphData (replace) and Compact (delete) on another thread cannot free it in between.
-			// CS_LIBRARY is taken first to keep the existing order CS_LIBRARY -> CS_FONTCACHE (ReloadAll).
-			CCriticalSectionLock __lock(CCriticalSectionLock::CS_LIBRARY);
+			// P-05: CS_LIBRARY is not needed here (FT_Glyph_Ref_Copy only increments an interlocked counter).
 			CCriticalSectionLock __lockCache(CCriticalSectionLock::CS_FONTCACHE);
 
 			chData = bGlyphIndex
@@ -2406,8 +2405,7 @@ BOOL ForEachGetGlyphGGO(FreeTypeDrawInfo& FTInfo, LPCTSTR lpString, int cbString
 		{
 			// S-01: hold CS_FONTCACHE from the cache lookup until the glyph is ref-copied, so that AddCharData /
 			// AddGlyphData (replace) and Compact (delete) on another thread cannot free it in between.
-			// CS_LIBRARY is taken first to keep the existing order CS_LIBRARY -> CS_FONTCACHE (ReloadAll).
-			CCriticalSectionLock __lock(CCriticalSectionLock::CS_LIBRARY);
+			// P-05: CS_LIBRARY is not needed here (FT_Glyph_Ref_Copy only increments an interlocked counter).
 			CCriticalSectionLock __lockCache(CCriticalSectionLock::CS_FONTCACHE);
 
 			chData = bGlyphIndex
