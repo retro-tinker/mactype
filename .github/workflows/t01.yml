@@ -150,6 +150,14 @@ jobs:
           j = b.index(b'{', i) + 1
           b = b[:i] + b'extern "C" __declspec(dllexport) volatile LONG g_t01_adds = 0;\r\n' + b[i:j] + b' InterlockedIncrement(&g_t01_adds);' + b[j:]
           open(p, 'wb').write(b)
+          # head だけ: s_GGOGlyphLoader.init（最初の描画で 1 回だけ、ロックなしで FreeType を使う）を CS_MANAGER で囲む
+          if sys.argv[1].startswith('mactype'):
+              q = 'mactype/ft.cpp'
+              c = open(q, 'rb').read()
+              k = b'\tif (!s_GGOGlyphLoader.init(freetype_library)) {\r\n\t\treturn FALSE;\r\n\t}\r\n'
+              assert c.count(k) >= 1, c.count(k)
+              c = c.replace(k, b'\t{\r\n\tCCriticalSectionLock __lockInit(CCriticalSectionLock::CS_MANAGER);\r\n' + k + b'\t}\r\n')
+              open(q, 'wb').write(c)
           PY
             git -C $d diff --stat
           done
