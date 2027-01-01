@@ -5,7 +5,7 @@
 # したら、base の結果に関係なくジョブを失敗させる。base だけが失敗したときは警告（tools/t01/run-t01.ps1）。
 # ログと結果（*.tsv、*.log、summary.md、使った DLL）は Artifacts（T01-<構成>-<SHA>）に残す。
 
-name: T-01 render check
+name: P-05 speed (throwaway)
 
 on:
   push:
@@ -32,6 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [Win32, x64]
+        rep: [1, 2]
     env:
       BASE_REF: ${{ github.event.inputs.base_ref || 'directwrite' }}
       MT_RUNS: ${{ github.event.inputs.mt_runs || '5' }}
@@ -200,16 +201,16 @@ jobs:
         run: |
           $root = $env:GITHUB_WORKSPACE
           $fontArgs = if ($env:T01_FONT_ARGS) { $env:T01_FONT_ARGS.Split('|') } else { @() }
-          & "$root\mactype\tools\t01\run-t01.ps1" -Tool "$root\out\t01\t01.exe" `
+          & "$root\mactype\tools\t01\speed-p05.ps1" -Tool "$root\out\t01\t01.exe" `
             -BaseDll $env:BASE_DLL -HeadDll $env:HEAD_DLL -OutDir "$root\out\result" -FontArgs $fontArgs `
-            -MtRuns ([int]$env:MT_RUNS)
+            -Runs 12
           exit $LASTEXITCODE
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: T01-${{ matrix.platform }}-${{ github.sha }}
+          name: T01-${{ matrix.platform }}-${{ matrix.rep }}-${{ github.sha }}
           path: |
             out/result/
             out/t01/t01.exe

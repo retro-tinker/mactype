@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <atomic>
 #include <vector>
 
 // ---------------------------------------------------------------- 文字列
@@ -665,6 +666,7 @@ int wmain(int argc, wchar_t** argv)
 	std::vector<std::wstring> addFonts, extraJP;
 	int repeat = 1, threads = 0, rounds = 3;
 	bool listFonts = false, gdiCheck = true;
+	std::wstring speed;   // 使い捨て（test/p05-speed）: same / spread / mixed
 	for (int i = 1; i < argc; ++i) {
 		std::wstring a = argv[i];
 		auto next = [&]() -> std::wstring { if (i + 1 >= argc) { Usage(); exit(4); } return argv[++i]; };
@@ -674,6 +676,7 @@ int wmain(int argc, wchar_t** argv)
 		else if (a == L"--threads") threads = _wtoi(next().c_str());
 		else if (a == L"--rounds") rounds = _wtoi(next().c_str());
 		else if (a == L"--add-font") addFonts.push_back(next());
+		else if (a == L"--speed") speed = next();
 		else if (a == L"--jp-face") extraJP.push_back(next());
 		else if (a == L"--list-fonts") listFonts = true;
 		else if (a == L"--no-gdi-check") gdiCheck = false;
@@ -788,6 +791,81 @@ int wmain(int argc, wchar_t** argv)
 
 	int failures = 0;
 	std::vector<Result> mt(cases.size());
+
+	if (!speed.empty()) {
+		// ---- 使い捨て（test/p05-speed）: 複数スレッドの速度を、周ごと・条件ごとに測る
+		const int n = (int)cases.size() - 1;   // 最後の漢字 2400 字は除く
+		if (speed == L"same" || speed == L"spread") {
+			// same: 全スレッドが同じケースを同時に描く（ふつうの T-01 と同じ）。spread: 開始位置をずらし、別々のケースを描く
+			const bool same = speed == L"same";
+			std::vector<std::vector<double>> draw(rounds, std::vector<double>(threads));
+			std::vector<double> start(rounds + 1);
+			Barrier bar(threads);
+			auto worker = [&](int t) {
+				CanvasSet cs;
+				for (int r = 0; r < rounds; ++r) {
+					bar.Wait();
+					if (t == 0) start[r] = NowMs();
+					for (int i = 0; i < n; ++i) {
+						if (same) bar.Wait();
+						const Case& k = cases[same ? i : (i + n / threads * t) % n];
+						draw[r][t] += DrawCase(k, *cs.Get(k.w, k.h)).drawMs;
+					}
+				}
+				bar.Wait();
+				if (t == 0) start[rounds] = NowMs();
+			};
+			std::vector<std::thread> ths;
+			for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
+			for (auto& th : ths) th.join();
+			for (int r = 0; r < rounds; ++r) {
+				double sum = 0;
+				for (double d : draw[r]) sum += d;
+				printf("SPEED %ls round%d wall %.1f draw %.1f\n", speed.c_str(), r + 1, start[r + 1] - start[r], sum);
+			}
+		} else {
+			// mixed: 2 本はキャッシュに載った文字だけを描き、その間ずっと、別の 2 本が新しい文字をラスタライズする
+			{
+				CanvasSet cs;
+				for (int i = 0; i < n; ++i) DrawCase(cases[i], *cs.Get(cases[i].w, cases[i].h));
+			}
+			std::atomic<bool> stop{ false };
+			std::atomic<int> coldDone{ 0 };
+			auto cold = [&](int t) {
+				for (int j = t; !stop; j += 2) {
+					CanvasSet cs;
+					Case k = cases[n];
+					k.height = -(20 + j % 30);
+					k.weight = (j / 30 % 2) ? FW_BOLD : FW_NORMAL;
+					k.w = kSweepPerLine * (-k.height) + 40;
+					k.h = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine) * (-k.height + 6) + 20;
+					DrawCase(k, *cs.Get(k.w, k.h));
+					++coldDone;
+				}
+			};
+			double draw[2] = {};
+			auto warm = [&](int t) {
+				CanvasSet cs;
+				for (int r = 0; r < rounds; ++r)
+					for (int i = 0; i < n; ++i) {
+						const Case& k = cases[(i + n / 2 * t) % n];
+						draw[t] += DrawCase(k, *cs.Get(k.w, k.h)).drawMs;
+					}
+			};
+			std::thread c0(cold, 0), c1(cold, 1);
+			Sleep(300);
+			const double t0 = NowMs();
+			std::thread w0(warm, 0), w1(warm, 1);
+			w0.join(); w1.join();
+			const double el = NowMs() - t0;
+			const int done = coldDone;
+			stop = true; c0.join(); c1.join();
+			printf("SPEED mixed warm wall %.1f draw %.1f\n", el, draw[0] + draw[1]);
+			printf("SPEED mixed cold wall %.3f draw %.3f\n", el / (done ? done : 1), 0.0);   // 新しい文字の側: 1 枚あたり
+		}
+		fflush(stdout);
+		ExitProcess(0);
+	}
 
 	if (threads == 0) {
 		// ---- 単スレッド
