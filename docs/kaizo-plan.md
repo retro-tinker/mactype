@@ -4,7 +4,7 @@
 
 | 項目 | 内容 |
 |---|---|
-| 対象 | retro-tinker/mactype の `directwrite` ブランチ、コミット `693ca92`（upstream snowie2000/mactype `directwrite` の `05052e8` に build.yml を足しただけの状態） |
+| 対象 | retro-tinker/mactype の `directwrite` ブランチ、コミット `693ca92`（upstream snowie2000/mactype `directwrite` の `05052e8` に build.yml を足しただけの状態）。その後、2027-01-01 に upstream の `bab8bf5` までを取り込んだ（S-10、1.3 B） |
 | 調査日 | 2026-11-16（2026-11-17 に更新。別セッションの検証 `docs/kaizo-plan-review.md` と、けんじさんの回答を反映した。対応の一覧は 8 章） |
 | 前提にする設定 | けんじさんの `Default.ini`。DirectWrite=1、HintingMode=1、AntiAliasMode=4、FontLoader=0、FontLink=2、FontSubstitutes=0 など。この設定で通る経路・通らない経路は 1.7 |
 | 対応 OS | Vista 以降の API を使ってよい（けんじさんの回答） |
@@ -119,6 +119,7 @@ Win32 と x64 で「関数内 static の初期化がスレッド安全かどう�
 | 対象 | 設置場所 | 条件 |
 |---|---|---|
 | `CreateFontIndirectW` / `CreateFontIndirectExW`（本体 `override.cpp:771, 689`） | `hook.cpp:434-451` | FontSubstitutes 有効時のみ、DllMain 内で |
+| `GdipCreateFontFamilyFromName` / `GdipCreateFontFromLogfontW`（upstream `6180b2b`、`bab8bf5` で追加） | `hook.cpp` の `HookGdiplusFontCreation` | FontSubstitutes 有効 かつ INI の `GdiPlus=1`（既定は 0）のときのみ、DllMain 内で。けんじさんの設定では通らない |
 | `DWriteCreateFactory`、`D2D1CreateFactory`、`D2D1CreateDevice`、`D2D1CreateDeviceContext` | `directwrite.cpp:1511-1526` | 対話ユーザーのプロセス かつ DirectWrite 設定有効、DllMain 内で |
 | COM メソッド（下表） | `directwrite.cpp` の `HOOK` マクロ（28-35） | 上の入口関数が呼ばれ、実物のオブジェクトが手に入ったとき |
 
@@ -285,7 +286,7 @@ DirectWrite / Direct2D 側は自前で描いていない。レンダリングパ
 | S-07 | 置換フォント記録 `FontCache` の読み取りがロックなしで、中の文字列ポインタをそのまま返す（FontSubstitutes 有効時のみ） | `override.cpp:399-415, 417-435, 444, 563, 582, 661, 680` | 中 | 低 | 高 | 通らない |
 | S-08 | `GetTextFaceA` / `GetTextFaceAliasW` のフックが、呼び出し元のバッファ長を無視して最大 32 文字書く（FontSubstitutes 有効時のみ） | `override.cpp:437-451, 579-595`（正しい例は `560-577`） | 中 | 低 | 高 | 通らない |
 | S-09 | COM メソッドのフック設置（`HOOK` マクロ）が直列化されていない。`ORIG_xxx` を上書きして無限再帰、またはフックの取りこぼし | `directwrite.cpp:28-35, 625, 797, 881`、`hook.cpp:111-123`、`gdipp.vcxproj:509` | 中 | 低 | 中 | 通る |
-| S-10 | 可変フォントの名前比較: ヒープの読み越し、例外の送出、メモリリーク | `ft.cpp:1320-1399, 3210`、`common.cpp:3-20` | 中 | 低〜中 | 高（例外の発生条件は中） | 通る |
+| S-10 | 可変フォントの名前比較: ヒープの読み越し、例外の送出、メモリリーク。**状態（2027-01-01）: 読み越し (a) は、upstream の `0e559d7` を取り込んで直った。例外 (b) とリーク (c) は残っている。2.2** | `ft.cpp:1320-1399, 3210`、`common.cpp:3-20` | 中 | 低〜中 | 高（例外の発生条件は中） | 通る |
 | S-11 | 設定の再読み込みが、描画スレッドと排他されていない | `settings.h:978-1012`、`settings.cpp:747-752, 1218-1235`、`fteng.h:619-647` | 中 | 高 | 高 | 通る（再読み込み時） |
 | S-12 | `WM_COPYDATA` の処理で JSON の例外を捕まえていない | `settings.h:1065-1098` | 小〜中 | 低 | 中 | 不明（ローダー次第） |
 | S-13 | `DllMain`（ローダーロック中）で、ファイル読み込み・FreeType 初期化・`LoadLibrary` などの重い処理をしている | `hook.cpp:558-559, 573, 584, 595-599`、`directwrite.cpp:1500-1506`、`settings.cpp:535-538` | 中 | 中〜高 | 高（実害は推測） | 通る |
@@ -491,6 +492,20 @@ Windows 11 の Segoe UI Variable など、名前つきインスタンスを持�
   2. (a) を直すときの注意: Windows 名前の変換 `to_utf16le` は、`char` を符号つきのまま `char16_t` に広げている（`common.cpp:9-10`）。下位バイトが 0x80 以上だと、上位バイトが 0xFF になる。つまり、非 ASCII の名前は今も正しく変換されていない。上の「結果を変えずに直せる」は、**読み越しだけを直し、この変換はそのまま残す**場合に正しい。変換まで直すと、非 ASCII のインスタンス名を持つフォントで、選ばれるインスタンスが変わりうる（5 章）。
   3. 起きる条件の絞り込み: 名前を変換するのは、名前 ID がインスタンスの ID と一致するレコードだけ（`ft.cpp:1367`）。Mac プラットフォームのその名前が ASCII だけなら、(b) は起きない。
 
+- **状態（2027-01-01）**: upstream の `0e559d7`（`directwrite` の `bab8bf5` までの取り込みに含まれる）と、この項目を突き合わせた。行番号は取り込んだ後のもの。
+  - 直ったもの（コードを読んで確認済み）:
+    - (a) 読み越し。Unicode プラットフォーム（`ft.cpp:1332`）も Windows プラットフォーム（`ft.cpp:1343`）も、長さを `string_len / sizeof(wchar_t)` にした。`to_utf16le` は、渡された文字列のバイト数だけを読む（`common.cpp:5`）。
+    - 補足 2 の `to_utf16le` の符号拡張も、一緒に直った（`common.cpp:6` で `unsigned char` にした）。**5 章で「触らない」としていたものが、upstream の側で変わった。**
+  - 残っているもの（コードを読んで確認済み）:
+    - (b) 例外。Mac プラットフォーム（`ft.cpp:1336`）と、Windows プラットフォームのその他の符号化（`ft.cpp:1346`）は、今も `to_wide_string` を通る。不正なバイト列なら `std::range_error` が飛び、`catch` はない。補足 1 の後遺症も同じ。
+    - (c) リーク。名前つきインスタンスが 0 個のとき、`FT_Done_MM_Var` を呼ばずに戻る（`ft.cpp:1393`）。
+    - Unicode プラットフォームの名前は、バイト順（フォントの中はビッグエンディアン）を直していないので、今も一致しない。上の「注意」に書いた「一致するようになる」変化は、起きない。
+  - 描画への影響:
+    - 確認済み: 変換の新旧を Linux に写して、全 65,536 通りの符号単位で比べた。結果が変わるのは、下位バイトが 0x80 以上のもの（上位バイトが 0xFF のものを除く）だけ。ASCII の名前は変わらない。
+    - 確認済み（Actions）: T-01 の単スレッドの画素は、553 ケースすべて取り込みの前と同じ（Win32 / x64）。ただし T-01 は、非 ASCII のインスタンス名を持つ可変フォントを使っていない。
+    - 推測: 名前つきインスタンスに非 ASCII の名前（「標準」「Léger」など）があり、GDI がその名前をスタイル名として返す可変フォントでは、今まで一致せず既定の太さで描いていたものが、正しい太さで描かれるようになりうる。実在するフォントでは確かめていない。
+  - この後に S-10 でやること: (b) → (c)。(a) は済み。
+
 #### S-11 設定の再読み込み
 
 - 確認済み: `ReloadConfig`（エクスポート）と `CControlCenter::LoadSetting` は、Individual 配列、置換表、リンクフォント表、除外集合を、ロックなしで空にして作り直す（`settings.h:1002-1006, 981-985`、`settings.cpp:747-752`）。`ReloadConfig` の先頭のロックはコメントアウトされている（`settings.h:999`）。描画スレッドはこれらをロックなしで読む（例: `FindIndividual`、`settings.cpp:1218-1235`）。`ReloadAll` の排他（`fteng.h:622-623`）は、フォントキャッシュの作り直しの部分だけ。
@@ -510,6 +525,7 @@ Windows 11 の Segoe UI Variable など、名前つきインスタンスを持�
 - 推測: 現状で固まる具体的な経路は見つけていない。ただし `DllMain` 内の `LoadLibrary` は、ほかの DLL の初期化順に影響する典型的な危険箇所。
 - 直し方の方向: P-11（`d2d1` / `dwrite` の遅延）が、安定性にも効く。
 - けんじさんの設定（DirectWrite=1）では、`LoadLibrary` の分も実際に通る（1.7）。
+- 追加（2027-01-01、確認済み）: upstream の `bab8bf5` で、`DllMain` の中の `LoadLibrary("gdiplus.dll")` が増えた（`hook.cpp` の `HookGdiplusFontCreation`）。FontSubstitutes 有効 かつ `GdiPlus=1` のときだけで、けんじさんの設定では通らない。
 
 #### S-14 動的アンロード
 
@@ -802,6 +818,7 @@ Windows 11 の Segoe UI Variable など、名前つきインスタンスを持�
 - S-18 f を、「残り」から、P-05 のすぐ次（5 番目）へ上げた。P-05 が同じブロックを書き換えるので、続けて行う方が手間が少ない（S-01 のレビュー R-5）。
 - その後ろの番号は、1 つずつ後ろへずれた（P-03 は 6 番目、S-04 は 7 番目、S-02 は 9 番目、…）。並びは変えていない。上の見直しの記録にある番号は、その時点のもの。
 - S-03 と `test/t01-mt-gate` は `directwrite` にマージ済み（`577625a`）。
+- upstream の `directwrite` を `bab8bf5` まで取り込んだ（ブランチ `merge/upstream-bab8bf5`、`902aca8`。衝突なし。フォークの build.yml と t01.yml は変えていない）。`Build MacType`（run 53142923675）と T-01（run 53142923691）が Win32 / x64 とも成功、553 ケースの画素は同じ、複数スレッドのモードは base / head とも 5 回中 5 回通った。中身は、S-10 (a) の修正と、GDI+ のフォント置換（既定で無効）の 2 つ。
 
 **段階 0: 確かめる手段を用意する（提案）**
 
@@ -846,7 +863,7 @@ Windows 11 の Segoe UI Variable など、名前つきインスタンスを持�
 **段階 2: 効果の大きい安定性修正（残り）**
 
 9. S-02 所有者つきロックの修正
-10. S-10 可変フォントの名前比較（(b) 例外 → (c) リーク → (a) 読み越しの順。Windows 11 で日常的に通る経路）
+10. S-10 可変フォントの名前比較（(b) 例外 → (c) リークの順。(a) 読み越しは、upstream の `0e559d7` の取り込みで直った。Windows 11 で日常的に通る経路）
 11. S-09 `HOOK` マクロの直列化（DirectWrite=1 なので通る。確認は実機）
 12. S-05、S-06
 
@@ -915,7 +932,7 @@ upstream に Issue / PR を出すなら、再現条件を説明しやすく差�
 - 存在しないフォント名の予備キャッシュのキーに、フォント名が入っていない（P-14 参照）。
 - DisplayAffinity の集合が、再読み込みで増えるだけで消えない（`settings.cpp:652-659`）。
 - Direct2D の描画フックが足す微小な傾き（P-19）。外すと、文字の位置と形がわずかに変わりうる。
-- Windows 名前の変換 `to_utf16le` の符号拡張（`common.cpp:9-10`。S-10 の補足 2）。直すと、非 ASCII のインスタンス名を持つ可変フォントで、選ばれるインスタンスが変わりうる。
+- Windows 名前の変換 `to_utf16le` の符号拡張（`common.cpp:9-10`。S-10 の補足 2）。直すと、非 ASCII のインスタンス名を持つ可変フォントで、選ばれるインスタンスが変わりうる。**→ upstream の `0e559d7` で直された。2027-01-01 の取り込みで、こちらにも入った（2.2 の S-10「状態」）。**
 - パス作成中のまま消された DC が、`DCArray` に残り続ける件（S-04 の補足）。直すと、その `HDC` の値を再利用した DC で、MacType が描くようになる。
 
 **使われていないコード（触らない。有効化するなら要注意）**
