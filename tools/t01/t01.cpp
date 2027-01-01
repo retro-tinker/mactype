@@ -823,6 +823,34 @@ int wmain(int argc, wchar_t** argv)
 				for (double d : draw[r]) sum += d;
 				printf("SPEED %ls round%d wall %.1f draw %.1f\n", speed.c_str(), r + 1, start[r + 1] - start[r], sum);
 			}
+		} else if (speed == L"sweepsame" || speed == L"sweepdiff") {
+			// 漢字 2400 字だけを描く（間引きで、毎周ほとんどの文字がキャッシュにない）。
+			// sweepsame: 全スレッドが同じ大きさで同時に描く（ふつうの T-01 と同じ）。sweepdiff: スレッドごとに大きさを変える
+			const bool same = speed == L"sweepsame";
+			volatile LONG* adds = (volatile LONG*)GetProcAddress(GetModuleHandleW(dllPath.c_str()), "g_t01_adds");
+			Barrier bar(threads);
+			std::vector<double> draw(threads);
+			auto worker = [&](int t) {
+				CanvasSet cs;
+				Case k = cases[n];
+				if (!same) k.height = -(14 + t);
+				k.w = kSweepPerLine * (-k.height) + 40;
+				k.h = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine) * (-k.height + 6) + 20;
+				for (int r = 0; r < rounds; ++r) {
+					if (same) bar.Wait();
+					draw[t] += DrawCase(k, *cs.Get(k.w, k.h)).drawMs;
+				}
+			};
+			const LONG a0 = adds ? *adds : 0;
+			const double t0 = NowMs();
+			std::vector<std::thread> ths;
+			for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
+			for (auto& th : ths) th.join();
+			const double el = NowMs() - t0;
+			double sum = 0;
+			for (double d : draw) sum += d;
+			printf("SPEED %ls time wall %.1f draw %.1f\n", speed.c_str(), el, sum);
+			printf("SPEED %ls adds wall %ld draw 0\n", speed.c_str(), adds ? *adds - a0 : -1);
 		} else {
 			// mixed: 2 本はキャッシュに載った文字だけを描き、その間ずっと、別の 2 本が新しい文字をラスタライズする
 			{

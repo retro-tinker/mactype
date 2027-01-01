@@ -135,6 +135,25 @@ jobs:
           }
 
       # ---------- MacType 本体（base と head）。macloader は要らないので MacType だけ ----------
+      # 使い捨て: キャッシュへの追加（= 新しくラスタライズした文字）を数える変数を、base と head に同じように足す
+      - name: Instrument (throwaway)
+        shell: bash
+        run: |
+          for d in mactype base; do
+            python - "$d/fteng.cpp" <<'PY'
+          import sys
+          p = sys.argv[1]
+          b = open(p, 'rb').read()
+          k = b'void FreeTypeFontCache::AddCharData('
+          assert b.count(k) == 1
+          i = b.index(k)
+          j = b.index(b'{', i) + 1
+          b = b[:i] + b'extern "C" __declspec(dllexport) volatile LONG g_t01_adds = 0;\r\n' + b[i:j] + b' InterlockedIncrement(&g_t01_adds);' + b[j:]
+          open(p, 'wb').write(b)
+          PY
+            git -C $d diff --stat
+          done
+
       - name: Build MacType (head and base)
         shell: pwsh
         run: |
@@ -203,7 +222,7 @@ jobs:
           $fontArgs = if ($env:T01_FONT_ARGS) { $env:T01_FONT_ARGS.Split('|') } else { @() }
           & "$root\mactype\tools\t01\speed-p05.ps1" -Tool "$root\out\t01\t01.exe" `
             -BaseDll $env:BASE_DLL -HeadDll $env:HEAD_DLL -OutDir "$root\out\result" -FontArgs $fontArgs `
-            -Runs 12
+            -Runs 20
           exit $LASTEXITCODE
 
       - name: Upload results
