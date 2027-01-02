@@ -850,6 +850,10 @@ static bool FreeTypeDrawBitmap(
 	CAlphaBlendColor& ab,
 	int x, int y)
 {
+	// S-25: no pixel of this glyph falls inside the cache bitmap. Going on would overflow (cx - x) * 3, -x * 3 etc. when x is huge.
+	// LCD_V is not handled below, so it keeps returning false (GDI draws it).
+	if (x >= FTGInfo.FTInfo->pCache->Size().cx || x <= -(int)FTGInfo.FTGlyph->bitmap.width)
+		return FTGInfo.FTGlyph->bitmap.pixel_mode != FT_PIXEL_MODE_LCD_V;
 	if (FTGInfo.FTGlyph->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY) {
 		// この関数自体はFT_PIXEL_MODE_GRAYにのみ対応し他に委譲する
 		switch (FTGInfo.FTGlyph->bitmap.pixel_mode) {
