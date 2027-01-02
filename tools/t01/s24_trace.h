@@ -27,7 +27,10 @@ struct S24Rec {
 };
 extern __declspec(thread) S24Rec* g_s24;
 S24Rec* S24Get();
-void S24Extent(HDC hdc, const WCHAR* s, int cb, UINT opt, int* newdx, BOOL r, SIZE p);
+BOOL S24Extent(HDC hdc, const WCHAR* s, int cb, UINT opt, int* newdx, SIZE* p);
+BOOL S24Width(HDC hdc, UINT a, UINT b, int* w);
+void S24Fallback(int error);
+void S24NullGlyph(int i, int st);
 void S24Anomaly(const char* what, int i, int v);
 double S24Now();
 extern volatile LONG g_s24cnt[8];
@@ -73,34 +76,80 @@ static void S24Dump1(S24Rec* k)
 		GetCurrentThreadId(), k->call, k->cb, k->sysLpDx, k->newdx, k->usedLpDx, k->r, k->gle, k->p.cx, k->p.cy, k->t0, k->t1);
 	S24Ints("prev", k->prev, k->cb); S24Ints("raw", k->raw, k->cb); S24Ints("diff", k->diff, k->cb);
 }
-// GDI が返した配列を調べる（差分にする前に呼ぶ）
-void S24Extent(HDC hdc, const WCHAR* s, int cb, UINT opt, int* newdx, BOOL r, SIZE p)
+// 試す直し方（環境変数 S24_MODE）: 0 なし / 1 GetTextExtentExPoint だけロック / 2 GetCharWidth32W も同じロック / 3 値を調べて、おかしければ 1 回だけ呼び直す
+static int S24Mode()
+{
+	static volatile LONG m = -1;
+	if (m < 0) { char b[8] = {}; GetEnvironmentVariableA("S24_MODE", b, 8); InterlockedExchange(&m, b[0] >= '0' && b[0] <= '9' ? b[0] - '0' : 0); }
+	return m;
+}
+static SRWLOCK g_s24gdi = SRWLOCK_INIT;
+static bool S24Wild(const int* v, int n)
+{
+	for (int i = 0; i < n; ++i) if (v[i] < 0 || v[i] > 99999 || (i && v[i] < v[i - 1])) return true;
+	return false;
+}
+BOOL S24Width(HDC hdc, UINT a, UINT b, int* w)
+{
+	const bool lock = S24Mode() == 2;
+	if (lock) AcquireSRWLockExclusive(&g_s24gdi);
+	BOOL r = GetCharWidth32W(hdc, a, b, w);
+	int w2 = 0;
+	GetCharWidth32W(hdc, a, b, &w2);
+	if (lock) ReleaseSRWLockExclusive(&g_s24gdi);
+	if (!r || *w != w2) { InterlockedIncrement(&g_s24cnt[3]); S24Anomaly("GetCharWidth32W differs", *w, w2); }
+	return r;
+}
+void S24Fallback(int error) { InterlockedIncrement(&g_s24cnt[2]); S24Anomaly("whole string drawn by GDI, error", 0, error); }
+void S24NullGlyph(int i, int st) { InterlockedIncrement(&g_s24cnt[6]); S24Anomaly("glyph drawn by GDI, state", i, st); }
+
+// GetTextExtentExPoint を呼んで、結果を記録する。同じ引数でもう一度呼んだ結果と比べる
+BOOL S24Extent(HDC hdc, const WCHAR* s, int cb, UINT opt, int* newdx, SIZE* p)
 {
 	S24Rec* k = S24Get();
+	const int mode = S24Mode();
+	const bool lock = mode == 1 || mode == 2;
+	#define S24GTE(out, size) ((opt & ETO_GLYPH_INDEX) ? GetTextExtentExPointI(hdc, (LPWORD)s, cb, 0, NULL, out, size) : GetTextExtentExPointW(hdc, s, cb, 0, NULL, out, size))
+	InterlockedIncrement(&g_s24inflight);
+	if (lock) AcquireSRWLockExclusive(&g_s24gdi);
+	SetLastError(0); k->t0 = S24Now();
+	BOOL r = S24GTE(newdx, p);
+	k->gle = GetLastError(); k->t1 = S24Now();
 	InterlockedIncrement(&g_s24cnt[5]);
-	k->r = r; k->p = p; k->r2 = -1;
+	k->r = r; k->p = *p;
 	const int n = cb < S24_MAX ? cb : S24_MAX;
 	for (int i = 0; i < n; ++i) k->raw[i] = newdx[i];
 	for (int i = 0; i < 8; ++i) k->text[i] = i < cb ? s[i] : 0;
-	if (!r) { InterlockedIncrement(&g_s24cnt[1]); S24Anomaly("extent returned FALSE", 0, (int)k->gle); return; }
-	int first = -1, bad = 0;
-	for (int i = 0; i < n; ++i)
-		if (newdx[i] < 0 || newdx[i] > 99999 || (i && newdx[i] < newdx[i - 1])) { if (first < 0) first = i; ++bad; }
-	if (first < 0 && n == cb && newdx[cb - 1] != p.cx) InterlockedIncrement(&g_s24cnt[7]);   // 最後の値と全体の幅が合わない（数えるだけ）
-	if (first < 0) return;
-	InterlockedIncrement(&g_s24cnt[0]);
-	int again[S24_MAX] = {}; SIZE p2 = {};
-	BOOL r2 = (opt & ETO_GLYPH_INDEX) ? GetTextExtentExPointI(hdc, (LPWORD)s, n, 0, NULL, again, &p2) : GetTextExtentExPointW(hdc, s, n, 0, NULL, again, &p2);
-	TEXTMETRICW tm = {}; GetTextMetricsW(hdc, &tm);
-	AcquireSRWLockExclusive(&g_s24lock);
-	if (g_s24events < 4) {
-		++g_s24events;
-		S24Printf("S24 EVENT extent: %d bad value(s), first index %d, in flight %ld, tm height %ld ave %ld first %04x last %04x\n", bad, first, g_s24inflight, tm.tmHeight, tm.tmAveCharWidth, tm.tmFirstChar, tm.tmLastChar);
-		S24Dump1(k);
-		S24Printf("    retry r %d size %ld,%ld\n", r2, p2.cx, p2.cy); S24Ints("raw2", again, n);
-		S24Printf("    text"); for (int i = 0; i < 8; ++i) S24Printf(" %04x", k->text[i]); S24Printf("\n");
+	int again[S24_MAX] = {}; SIZE p2 = {}; BOOL r2 = -1;
+	if (cb <= S24_MAX) r2 = S24GTE(again, &p2);
+	if (lock) ReleaseSRWLockExclusive(&g_s24gdi);
+	InterlockedDecrement(&g_s24inflight);
+	if (!r) { InterlockedIncrement(&g_s24cnt[1]); S24Anomaly("extent returned FALSE", 0, (int)k->gle); return r; }
+	int first = -1, bad = 0, prevd = 0;
+	if (r2 > 0) for (int i = 0; i < n; ++i) {
+		const int d = (int)((unsigned)newdx[i] - (unsigned)again[i]);   // 差が変わった所 = 幅がおかしい文字
+		if (d != prevd) { if (first < 0) first = i; ++bad; }
+		prevd = d;
 	}
-	ReleaseSRWLockExclusive(&g_s24lock);
+	const bool wild = S24Wild(newdx, n);
+	if (wild) InterlockedIncrement(&g_s24cnt[0]);
+	if (first >= 0) {
+		if (!wild) InterlockedIncrement(&g_s24cnt[7]);      // おかしいが、ありえる範囲の値
+		AcquireSRWLockExclusive(&g_s24lock);
+		if (g_s24events < 4) {
+			++g_s24events;
+			S24Printf("S24 EVENT extent %s: %d char(s) with wrong width, first index %d, width %d (0x%08X) instead of %d, in flight %ld\n", wild ? "wild" : "plausible", bad, first,
+				newdx[first] - (first ? newdx[first - 1] : 0), newdx[first] - (first ? newdx[first - 1] : 0), again[first] - (first ? again[first - 1] : 0), g_s24inflight);
+			S24Dump1(k);
+			S24Ints("raw2", again, n);
+		}
+		ReleaseSRWLockExclusive(&g_s24lock);
+	}
+	if (mode == 3 && wild) {
+		r = S24GTE(newdx, p);
+		if (r && S24Wild(newdx, n)) r = FALSE;
+	}
+	return r;
 }
 void S24Anomaly(const char* what, int i, int v)
 {
@@ -118,8 +167,8 @@ void S24Anomaly(const char* what, int i, int v)
 // t01.exe が呼ぶ。crash = 1 なら、落ちたスレッドの記録も書く（落ちたスレッドの上で呼ぶこと）
 extern "C" __declspec(dllexport) const char* S24Dump(int crash)
 {
-	S24Printf("S24 COUNT calls %ld badExtent %ld extentFalse %ld badLeft %ld badGdi32x %ld badX %ld widthMismatch %ld\n",
-		g_s24cnt[5], g_s24cnt[0], g_s24cnt[1], g_s24cnt[2], g_s24cnt[3], g_s24cnt[4], g_s24cnt[7]);
+	S24Printf("S24 COUNT calls %ld wildExtent %ld extentFalse %ld plausibleExtent %ld badCharWidth %ld badX %ld gdiString %ld gdiGlyph %ld\n",
+		g_s24cnt[5], g_s24cnt[0], g_s24cnt[1], g_s24cnt[7], g_s24cnt[3], g_s24cnt[4], g_s24cnt[2], g_s24cnt[6]);
 	S24Rec* k = g_s24;
 	if (crash && k) {
 		S24Printf("S24 CRASHREC draw i %d x %d (0x%08X) left %d top %d bitmap %dx%d pitch %d mode %d buf %p glyph %p | cache %ldx%ld pixels %p\n",

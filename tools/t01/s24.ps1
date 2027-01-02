@@ -26,49 +26,49 @@ $stat = @{}
 function Add([string]$k, [int]$n = 1) { $script:stat[$k] = [int]$script:stat[$k] + $n }
 
 # 1. GDI だけ（MacType の DLL を読まない）
-foreach ($mode in 'gdiext', 'gdiextlock') {
+foreach ($mode in 'gdiext', 'gdiextlock', 'gdimix', 'gdimixlock1', 'gdimixlock2') {
     $shown = 0
     for ($i = 1; $i -le $Runs; $i++) {
-        $a = @('--dll', $dlls['base'], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', $mode) + $FontArgs
+        $a = @('--dll', $dlls['head'], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', $mode) + $FontArgs
         $out = & $Tool @a
         Add "$mode runs"
         if ($LASTEXITCODE -ne 0) { Add "$mode exit!=0"; Write-Host "BAD $mode $i exit $LASTEXITCODE"; $out | Write-Host }
-        $c = $out | Where-Object { $_ -match '^GDIEXT COUNT \S+ calls (\d+) bad (\d+) false (\d+) retryBad (\d+)' }
-        if ($c -and $c -match 'calls (\d+) bad (\d+) false (\d+) retryBad (\d+)') {
-            Add "$mode calls" $Matches[1]; Add "$mode badcalls" $Matches[2]; Add "$mode false" $Matches[3]; Add "$mode retryBad" $Matches[4]
-            if ([int]$Matches[2] -gt 0) { Add "$mode badruns"; if ($shown++ -lt 3) { $out | Where-Object { $_ -match '^GDIEXT|^    ' } | Write-Host } }
+        $c = $out | Where-Object { $_ -match '^GDI COUNT' } | Select-Object -Last 1
+        if ($c -match 'calls (\d+) wild (\d+) plausible (\d+) false (\d+) late (\d+) cwcalls (\d+) cwbad (\d+)') {
+            $n = 1; foreach ($f in 'calls', 'wild', 'plausible', 'false', 'late', 'cwcalls', 'cwbad') { Add "$mode $f" $Matches[$n]; $n++ }
+            $c -match 'wild (\d+) plausible (\d+) false (\d+) late (\d+) cwcalls (\d+) cwbad (\d+)' | Out-Null
+            if ([int]$Matches[1] + [int]$Matches[2] + [int]$Matches[6]) { Add "$mode badruns"; if ($shown++ -lt 4) { $out | Where-Object { $_ -match '^GDI' } | Write-Host } }
         }
     }
 }
 
-# 2. MacType あり。base = 素のまま、head = 目印で埋める
-$shownEv = @{ base = 0; head = 0 }
+# 2. MacType あり。S24_MODE: 0 素のまま / 1 GetTextExtentExPoint だけロック / 2 GetCharWidth32W も / 3 値を調べて呼び直す
+$shownEv = @{}
 for ($i = 1; $i -le $Runs; $i++) {
-    $order = if ($i % 2) { 'base', 'head' } else { 'head', 'base' }
-    foreach ($label in $order) {
-        $a = @('--dll', $dlls[$label], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', 'sweepsame') + $FontArgs
+    $order = 0, 1, 2, 3
+    for ($q = 0; $q -lt 4; $q++) {
+        $m = $order[($q + $i) % 4]; $label = "mode$m"
+        $env:S24_MODE = "$m"
+        $a = @('--dll', $dlls['head'], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', 'sweepsame') + $FontArgs
         $out = & $Tool @a
         $code = $LASTEXITCODE
         Add "$label runs"
         if ($code -ne 0) { Add "$label crash" }
-        $ev = @($out | Where-Object { $_ -match '^S24 EVENT' }).Count
-        if ($ev) { Add "$label runs-with-event" }
-        if ($code -ne 0 -and -not $ev) { Add "$label crash-without-event" }
+        $ev = @($out | Where-Object { $_ -match '^S24 EVENT' })
+        foreach ($e in $ev) { Add "$label event[$(($e -replace '^S24 EVENT ', '') -replace ':.*$|,.*$', '')]" }
         $pix = 0
         foreach ($l in $out) { if ($l -match '^PIXELS round (\d+) bad (\d+)') { Add "$label pixbad-round$($Matches[1])" $Matches[2]; $pix += [int]$Matches[2] } }
         if ($pix) { Add "$label runs-with-bad-pixels"; if (-not $ev) { Add "$label bad-pixels-without-event" } }
+        if ($code -ne 0 -and -not $ev) { Add "$label crash-without-event" }
         if ($code -ne 0 -or $ev -or $pix) {
-            $shownEv[$label]++
-            if ($shownEv[$label] -le 12 -or ($code -ne 0 -and -not $ev)) {
-                Write-Host "==== $label run $i exit $code events $ev badpixels $pix"
-                $out | Where-Object { $_ -match '^S24|^    |^CRASH|^  |^PIXELS' -and $_ -notmatch '^  STK' } | Write-Host
+            $shownEv[$label] = [int]$shownEv[$label] + 1
+            if ($shownEv[$label] -le 10 -or ($code -ne 0 -and -not $ev)) {
+                Write-Host "==== $label run $i exit $code events $($ev.Count) badpixels $pix"
+                $out | Where-Object { $_ -match '^S24|^    (tid|raw|diff)|^CRASH|^  (access|round|#0)|^PIX' } | Write-Host
             }
         }
         $c = $out | Where-Object { $_ -match '^S24 COUNT' } | Select-Object -Last 1
-        if ($c -match 'calls (\d+) badExtent (\d+) extentFalse (\d+) badLeft (\d+) badGdi32x (\d+) badX (\d+) widthMismatch (\d+)') {
-            Add "$label calls" $Matches[1]; Add "$label badExtent" $Matches[2]; Add "$label extentFalse" $Matches[3]
-            Add "$label badLeft" $Matches[4]; Add "$label badGdi32x" $Matches[5]; Add "$label badX" $Matches[6]; Add "$label widthMismatch" $Matches[7]
-        }
+        if ($c) { foreach ($x in [regex]::Matches($c, '(\w+) (\d+)')) { Add "$label n.$($x.Groups[1].Value)" $x.Groups[2].Value } }
     }
 }
 Write-Host "==== TOTAL"

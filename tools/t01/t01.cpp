@@ -788,51 +788,46 @@ int wmain(int argc, wchar_t** argv)
 		Info("dll %s (%lu bytes)", ToUtf8(dllPath).c_str(), fa.nFileSizeLow);
 	}
 	const double tl0 = NowMs();
-	if (speed == L"gdiext" || speed == L"gdiextlock") {
-		// 使い捨て（test/s24-trace）: MacType なしで、8 スレッドが同時に GetTextExtentExPointW を呼ぶ。newdx と同じ使い方
+	if (speed.rfind(L"gdi", 0) == 0) {
+		// 使い捨て（test/s24-trace）: MacType なしで、8 スレッドが同時に GDI に文字幅を聞く。MacType と同じ呼び方。
+		// gdiext: GetTextExtentExPointW だけ / gdimix: 続けて 1 文字ずつ GetCharWidth32W も呼ぶ
+		// gdiextlock: GetTextExtentExPointW をロック / gdimixlock1: 同じく、GetCharWidth32W は素のまま / gdimixlock2: 両方を同じロックで囲む
 		const Case& k = cases.back();
 		Barrier bar(threads);
 		SRWLOCK lk = SRWLOCK_INIT;
-		std::atomic<int> calls{ 0 }, badCalls{ 0 }, falseCalls{ 0 }, retryBad{ 0 };
-		std::mutex pm;
-		const bool lock = speed == L"gdiextlock";
-		auto worker = [&](int t) {
-			Canvas c;
-			if (!c.Create(k.w, k.h)) return;
+		const bool mix = speed.rfind(L"gdimix", 0) == 0;
+		const bool lockExt = speed.find(L"lock") != std::wstring::npos, lockCw = speed == L"gdimixlock2";
+		const int nLines = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine);
+		struct Got { int n; BOOL ok; int v[64]; int w[64]; };
+		std::vector<std::vector<Got>> got(threads, std::vector<Got>(nLines * rounds));
+		auto measure = [&](HDC dc, int line, Got& g, bool useLock) {
+			const size_t i = (size_t)line * kSweepPerLine;
+			g.n = (int)std::min<size_t>(kSweepPerLine, g_sweepText.size() - i);
+			for (int q = 0; q < 64; ++q) { g.v[q] = 0x2BB00000 | q; g.w[q] = -1; }
+			SIZE p = {};
+			if (useLock && lockExt) AcquireSRWLockExclusive(&lk);
+			g.ok = GetTextExtentExPointW(dc, g_sweepText.c_str() + i, g.n, 0, nullptr, g.v, &p);
+			if (useLock && lockExt) ReleaseSRWLockExclusive(&lk);
+			if (mix) for (int q = 0; q < g.n; ++q) {
+				if (useLock && lockCw) AcquireSRWLockExclusive(&lk);
+				GetCharWidth32W(dc, g_sweepText[i + q], g_sweepText[i + q], &g.w[q]);
+				if (useLock && lockCw) ReleaseSRWLockExclusive(&lk);
+			}
+		};
+		auto font = [&]() {
 			LOGFONTW lf = {};
 			lf.lfHeight = k.height; lf.lfWeight = k.weight; lf.lfCharSet = DEFAULT_CHARSET;
 			lstrcpynW(lf.lfFaceName, k.face.c_str(), LF_FACESIZE);
+			return CreateFontIndirectW(&lf);
+		};
+		auto worker = [&](int t) {
+			Canvas c;
+			if (!c.Create(k.w, k.h)) return;
 			bar.Wait();
 			for (int rd = 0; rd < rounds; ++rd) {
-				HFONT f = CreateFontIndirectW(&lf);
+				HFONT f = font();
 				HGDIOBJ of = SelectObject(c.dc, f);
-				for (size_t i = 0; i < g_sweepText.size(); i += kSweepPerLine) {
-					int n = (int)std::min<size_t>(kSweepPerLine, g_sweepText.size() - i);
-					int v[64]; SIZE p = {};
-					for (int q = 0; q < 64; ++q) v[q] = 0x2BB00000 | q;
-					if (lock) AcquireSRWLockExclusive(&lk);
-					BOOL ok = GetTextExtentExPointW(c.dc, g_sweepText.c_str() + i, n, 0, nullptr, v, &p);
-					if (lock) ReleaseSRWLockExclusive(&lk);
-					++calls;
-					if (!ok) { ++falseCalls; continue; }
-					int bad = 0, first = -1;
-					for (int q = 0; q < n; ++q)
-						if (v[q] < 0 || v[q] > 99999 || (q && v[q] < v[q - 1])) { ++bad; if (first < 0) first = q; }
-					if (!bad) continue;
-					++badCalls;
-					int w[64]; SIZE p2 = {};
-					for (int q = 0; q < 64; ++q) w[q] = 0x2BB00000 | q;
-					BOOL ok2 = GetTextExtentExPointW(c.dc, g_sweepText.c_str() + i, n, 0, nullptr, w, &p2);
-					int bad2 = 0;
-					for (int q = 0; q < n; ++q) if (w[q] < 0 || w[q] > 99999) ++bad2;
-					if (!ok2 || bad2) ++retryBad;
-					std::lock_guard<std::mutex> g(pm);
-					if (badCalls <= 2) {
-						printf("GDIEXT EVENT thread %d round %d line %d n %d bad %d first %d size %ld,%ld retry %d bad %d size %ld\n   ", t, rd, (int)(i / kSweepPerLine), n, bad, first, p.cx, p.cy, ok2, bad2, p2.cx);
-						for (int q = 0; q < n; ++q) printf((v[q] < 0 || v[q] > 99999) ? " 0x%08X" : " %d", v[q]);
-						printf("\n");
-					}
-				}
+				for (int l = 0; l < nLines; ++l) measure(c.dc, l, got[t][rd * nLines + l], true);
 				SelectObject(c.dc, of); DeleteObject(f);
 			}
 			c.Destroy();
@@ -840,7 +835,32 @@ int wmain(int argc, wchar_t** argv)
 		std::vector<std::thread> ths;
 		for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
 		for (auto& th : ths) th.join();
-		printf("GDIEXT COUNT %ls calls %d bad %d false %d retryBad %d\n", speed.c_str(), calls.load(), badCalls.load(), falseCalls.load(), retryBad.load());
+		// 1 本になってから測ったものを正解にする
+		std::vector<Got> ref(nLines);
+		{
+			Canvas c; c.Create(k.w, k.h);
+			HFONT f = font(); HGDIOBJ of = SelectObject(c.dc, f);
+			for (int l = 0; l < nLines; ++l) measure(c.dc, l, ref[l], false);
+			SelectObject(c.dc, of); DeleteObject(f); c.Destroy();
+		}
+		int calls = 0, wild = 0, plausible = 0, fals = 0, cwCalls = 0, cwBad = 0, shown = 0, late = 0;
+		for (int t = 0; t < threads; ++t) for (int x = 0; x < nLines * rounds; ++x) {
+			const Got& g = got[t][x]; const Got& e = ref[x % nLines];
+			++calls;
+			if (!g.ok) { ++fals; continue; }
+			int first = -1, nbad = 0; bool w = false;
+			for (int q = 0; q < g.n; ++q) {
+				const int a = (int)((unsigned)g.v[q] - (unsigned)(q ? g.v[q - 1] : 0)), b = e.v[q] - (q ? e.v[q - 1] : 0);
+				if (a != b) { ++nbad; if (first < 0) first = q; if (a < 0 || a > 1000) w = true; }
+				if (mix) { ++cwCalls; if (g.w[q] != e.w[q]) { if (!cwBad++) printf("GDI EVENT charwidth thread %d round %d line %d index %d got %d want %d\n", t, x / nLines, x % nLines, q, g.w[q], e.w[q]); } }
+			}
+			if (first < 0) continue;
+			if (w) ++wild; else ++plausible;
+			if (x >= nLines) ++late;
+			if (shown < 2 || !w) { ++shown; printf("GDI EVENT extent thread %d round %d line %d: %d char(s) wrong, first index %d width %d (0x%08X) want %d\n", t, x / nLines, x % nLines, nbad, first,
+				(int)((unsigned)g.v[first] - (unsigned)(first ? g.v[first - 1] : 0)), (unsigned)g.v[first] - (unsigned)(first ? g.v[first - 1] : 0), e.v[first] - (first ? e.v[first - 1] : 0)); }
+		}
+		printf("GDI COUNT %ls calls %d wild %d plausible %d false %d late %d cwcalls %d cwbad %d\n", speed.c_str(), calls, wild, plausible, fals, late, cwCalls, cwBad);
 		fflush(stdout);
 		ExitProcess(0);
 	}
@@ -912,6 +932,7 @@ int wmain(int argc, wchar_t** argv)
 			Barrier bar(threads);
 			std::vector<double> draw(threads);
 			std::vector<std::vector<uint64_t>> hashes(rounds, std::vector<uint64_t>(threads));
+			std::vector<std::vector<uint32_t>> shot(threads);
 			auto worker = [&](int t) {
 				CanvasSet cs;
 				Case k = cases[n];
@@ -924,6 +945,7 @@ int wmain(int argc, wchar_t** argv)
 					const Result res = DrawCase(k, *cs.Get(k.w, k.h));
 					draw[t] += res.drawMs;
 					hashes[r][t] = res.hash;
+					if (same && r == 0) { const Canvas& cv = *cs.Get(k.w, k.h); shot[t].assign(cv.bits, cv.bits + (size_t)cv.w * cv.h); }
 				}
 			};
 			const LONG a0 = adds ? *adds : 0;
@@ -944,6 +966,26 @@ int wmain(int argc, wchar_t** argv)
 				k.w = kSweepPerLine * (-k.height) + 40;
 				k.h = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine) * (-k.height + 6) + 20;
 				const uint64_t ref = DrawCase(k, *cs.Get(k.w, k.h)).hash;
+				{	// 1 周目で画素の違うスレッドは、どの行のどこが違うかを出す
+					const Canvas& cv = *cs.Get(k.w, k.h);
+					const int lineH = -k.height + 6;
+					for (int t = 0; t < threads; ++t) {
+						if (hashes[0][t] == ref) continue;
+						int shown = 0;
+						for (int line = 0; line * lineH + 6 < cv.h; ++line) {
+							int x0 = 1 << 30, x1 = -1, cnt = 0, ink = 0, inkRef = 0;
+							for (int y = line * lineH + 6; y < (line + 1) * lineH + 6 && y < cv.h; ++y)
+								for (int x = 0; x < cv.w; ++x) {
+									const uint32_t a = shot[t][(size_t)y * cv.w + x], b = cv.bits[(size_t)y * cv.w + x];
+									if ((a & 0xFFFFFF) != 0xFFFFFF) ++ink;
+									if ((b & 0xFFFFFF) != 0xFFFFFF) ++inkRef;
+									if (a != b) { ++cnt; if (x < x0) x0 = x; if (x > x1) x1 = x; }
+								}
+							if (cnt && shown++ < 4) printf("PIXDIFF thread %d line %d: %d px differ, x %d..%d (char %d..%d), ink %d want %d\n", t, line, cnt, x0, x1, (x0 - 8) / -k.height, (x1 - 8) / -k.height, ink, inkRef);
+						}
+						printf("PIXDIFF thread %d: %d line(s)\n", t, shown);
+					}
+				}
 				for (int r = 0; r < rounds; ++r) {
 					int bad = 0;
 					for (uint64_t h : hashes[r]) bad += h != ref;

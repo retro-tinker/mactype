@@ -135,12 +135,12 @@ jobs:
           }
 
       # ---------- MacType 本体（base と head）。macloader は要らないので MacType だけ ----------
-      # 使い捨て: S-24 の記録を差し込む。base は素のまま（plain）、head は newdx を目印で埋めてから GDI を呼ぶ（sentinel）
+      # 使い捨て: S-24 の記録を差し込む。試す直し方は、環境変数 S24_MODE で切り替える
       - name: Instrument (throwaway)
         shell: bash
         run: |
           python mactype/tools/t01/s24-instrument.py base plain
-          python mactype/tools/t01/s24-instrument.py mactype sentinel
+          python mactype/tools/t01/s24-instrument.py mactype plain
           git -C mactype diff --stat; git -C base diff --stat
 
       - name: Build MacType (head and base)
