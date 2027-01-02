@@ -1053,10 +1053,12 @@ int wmain(int argc, wchar_t** argv)
 		if (speed == L"first") {   // プロセスで最初の 1 回と、同じものを続けて 2 回。画素が回ごとに揺れるか
 			LOGFONTW lf = {}; lf.lfHeight = -13; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, L"Segoe UI", LF_FACESIZE);
 			SelectObject(c.dc, CreateFontIndirectW(&lf));
+			{ SIZE z = {}; INT ext[8] = {}; GetTextExtentExPointW(c.dc, la, 5, 0, nullptr, ext, &z); }   // 1 回目の edge と同じ順番にする
 			std::vector<uint32_t> shot[3]; unsigned long long h[3];
 			for (int q = 0; q < 3; ++q) { draw("first", q, 0, L"Segoe UI", la, 40, 0, nullptr, nullptr); h[q] = HashCanvas(c).hash; shot[q].assign(c.bits, c.bits + W * H); }
 			int d = 0, x0 = W, x1 = -1;
 			for (int i = 0; i < W * H; ++i) if (shot[0][i] != shot[2][i]) { ++d; x0 = std::min<int>(x0, i % W); x1 = std::max<int>(x1, i % W); }
+			if (d) for (int y = 0, left = 24; y < H; ++y) for (int x = 0; x < W && left; ++x) if (shot[0][y * W + x] != shot[2][y * W + x]) { --left; printf("FIRSTPX %d,%d %06x then %06x\n", x, y, shot[0][y * W + x] & 0xFFFFFF, shot[2][y * W + x] & 0xFFFFFF); }
 			printf("FIRST %016llx %016llx %016llx diffpixels %d x %d..%d\n", h[0], h[1], h[2], d, x0, x1);
 			fflush(stdout); ExitProcess(0);
 		}
