@@ -203,7 +203,7 @@ jobs:
           $fontArgs = if ($env:T01_FONT_ARGS) { $env:T01_FONT_ARGS.Split('|') } else { @() }
           & "$root\mactype\tools\t01\s24.ps1" -Tool "$root\out\t01\t01.exe" `
             -BaseDll $env:BASE_DLL -HeadDll $env:HEAD_DLL -OutDir "$root\out\result" -FontArgs $fontArgs `
-            -Runs 200
+            -Runs 600
           exit $LASTEXITCODE
 
       - name: Upload results

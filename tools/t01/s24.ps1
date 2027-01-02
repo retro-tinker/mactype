@@ -25,44 +25,21 @@ foreach ($x in @(@('base', $BaseDll), @('head', $HeadDll))) {
 $stat = @{}
 function Add([string]$k, [int]$n = 1) { $script:stat[$k] = [int]$script:stat[$k] + $n }
 
-# 0. 幅が特別になる設定（1 本だけ）: base と head で画素が同じか
-$odd = @{}
-foreach ($label in 'base', 'head') {
-    $out = & $Tool @(@('--dll', $dlls[$label], '--no-gdi-check', '--speed', 'odd') + $FontArgs)
-    Write-Host "ODDRUN $label exit $LASTEXITCODE"
-    $odd[$label] = @($out | Where-Object { $_ -match '^ODD ' })
-    if ($label -eq 'base' -or $LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match '^ODD |^CRASH|^  (access|#0)' } | Write-Host }
-}
-$d = @(Compare-Object $odd['base'] $odd['head'])
-Write-Host "ODDDIFF cases $($odd['base'].Count)/$($odd['head'].Count) differing lines $($d.Count)"
-$d | ForEach-Object { Write-Host "ODDDIFF $($_.SideIndicator) $($_.InputObject)" }
-
-# 0b. アプリの lpDx がおかしい場合（S-25）: 素の GDI、base、head
-foreach ($who in 'gdi', 'base', 'head') {
-    $mode = if ($who -eq 'gdi') { 'plainbaddx' } else { 'baddx' }
-    $dll = if ($who -eq 'gdi') { $dlls['base'] } else { $dlls[$who] }
-    for ($q = 1; $q -le 76; $q++) {
+# 1. S-24 b の 4 つの道（おかしい幅をわざと返す）。--rounds = モード + 1、+10 で文字番号
+foreach ($q in 1, 2, 3, 4, 5, 11, 12, 13, 14, 15) {
+    foreach ($who in 'gdi', 'base', 'head') {
+        $mode = if ($who -eq 'gdi') { 'plaininject' } else { 'inject' }
+        $dll = if ($who -eq 'gdi') { $dlls['base'] } else { $dlls[$who] }
         $out = & $Tool @(@('--dll', $dll, '--no-gdi-check', '--speed', $mode, '--rounds', "$q") + $FontArgs)
-        $code = $LASTEXITCODE
-        Add "baddx $who runs"
-        $t = ($out | Where-Object { $_ -match '^BADDX' } | Select-Object -First 1)
-        if ($code -ne 0) {
-            Add "baddx $who crash"
-            $at = ($out | Where-Object { $_ -match '^  #00' } | Select-Object -First 1)
-            Write-Host "BADDXCRASH $who exit $code | $t | $at"
-        }
+        Write-Host ("INJRUN q{0} {1} exit {2} | {3}" -f $q, $who, $LASTEXITCODE, (($out | Where-Object { $_ -match '^INJ|^FAIL|^  #00' } | Select-Object -First 1)))
     }
 }
-
-# 1. GDI だけ（MacType の DLL を読まない）。S-24 b と同じ規則で測り直した成績
-for ($i = 1; $i -le $Runs; $i++) {
-    $out = & $Tool @(@('--dll', $dlls['head'], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', 'gdiapp') + $FontArgs)
-    Add 'gdiapp runs'
-    if ($LASTEXITCODE -ne 0) { Add 'gdiapp exit!=0' }
-    $c = $out | Where-Object { $_ -match '^GDI REMEASURE' } | Select-Object -Last 1
-    if ($c) { foreach ($x in [regex]::Matches($c, '(\w+) (\d+)')) { Add "gdiapp remeasure.$($x.Groups[1].Value)" $x.Groups[2].Value } }
-    $c = $out | Where-Object { $_ -match '^GDI COUNT' } | Select-Object -Last 1
-    if ($c -match 'calls (\d+) wild (\d+) plausible (\d+)') { Add 'gdiapp left-wild' $Matches[2]; Add 'gdiapp left-plausible' $Matches[3] }
+# 1b. lpDx が NULL なのに ETO_PDY
+foreach ($who in 'gdi', 'base') {
+    for ($q = 1; $q -le 10; $q++) {
+        $out = & $Tool @(@('--dll', $dlls['base'], '--no-gdi-check', '--speed', $(if ($who -eq 'gdi') { 'plainpdynull' } else { 'pdynull' })) + $FontArgs)
+        Write-Host ("PDYRUN {0} exit {1} | {2}" -f $who, $LASTEXITCODE, (($out | Where-Object { $_ -match '^INJ|^  #00' } | Select-Object -First 1)))
+    }
 }
 
 # 2. MacType あり。素のままの base（directwrite）と head（S-24 の修正入り）を、同じ回数ずつ、先後を入れ替えながら

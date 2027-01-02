@@ -679,6 +679,40 @@ static void Usage()
 		"  --no-gdi-check      素の GDI と画素が違うかの確認を省く（速度だけ見たいとき）\n");
 }
 
+// 使い捨て: S-24 b の 4 つの道を確実に通す。Core DLL が呼ぶ GetTextExtentExPointW / I を差し替えて、わざとおかしい幅を返す
+static int g_injMode = 0, g_injCalls = 0;
+static int InjBad(int mode, int call) {
+	// 1: 1 回目だけおかしい / 2: 2 回とも、別の値 / 3: 2 回とも同じ 40000 / 4: 1 回目がおかしく、2 回目は失敗
+	if (mode == 3) return 40000;
+	if (call == 1) return -1358967037;
+	return mode == 2 ? 0x2EC1F161 : 0;
+}
+static BOOL InjApply(BOOL ok, int n, LPINT dx) {
+	const int call = ++g_injCalls;
+	if (!ok || !dx || !g_injMode) return ok;
+	if (g_injMode == 4 && call > 1) return FALSE;
+	const int bad = InjBad(g_injMode, call);
+	if (bad) for (int i = n > 3 ? 3 : n - 1, d = bad - 16; i < n; ++i) dx[i] = (int)((unsigned)dx[i] + (unsigned)d);
+	return ok;
+}
+static BOOL WINAPI InjW(HDC h, LPCWSTR s, int n, int m, LPINT f, LPINT dx, LPSIZE z) { return InjApply(GetTextExtentExPointW(h, s, n, m, f, dx, z), n, dx); }
+static BOOL WINAPI InjI(HDC h, LPWORD s, int n, int m, LPINT f, LPINT dx, LPSIZE z) { return InjApply(GetTextExtentExPointI(h, s, n, m, f, dx, z), n, dx); }
+static int PatchIat(HMODULE m, const char* name, void* fn) {
+	BYTE* b = (BYTE*)m; int hits = 0;
+	auto* nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+	auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	for (auto* d = (IMAGE_IMPORT_DESCRIPTOR*)(b + dir.VirtualAddress); d->Name; ++d) {
+		auto* o = (IMAGE_THUNK_DATA*)(b + d->OriginalFirstThunk); auto* t = (IMAGE_THUNK_DATA*)(b + d->FirstThunk);
+		for (; o->u1.AddressOfData; ++o, ++t) {
+			if (IMAGE_SNAP_BY_ORDINAL(o->u1.Ordinal)) continue;
+			if (strcmp((char*)((IMAGE_IMPORT_BY_NAME*)(b + o->u1.AddressOfData))->Name, name)) continue;
+			DWORD old; VirtualProtect(&t->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+			t->u1.Function = (ULONG_PTR)fn; VirtualProtect(&t->u1.Function, sizeof(void*), old, &old); ++hits;
+		}
+	}
+	return hits;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
@@ -937,6 +971,23 @@ int wmain(int argc, wchar_t** argv)
 		ExitProcess(0);
 	};
 	if (speed == L"plainbaddx") badDx();
+	// inject: --rounds = モード（0 = 差し替えなし）+ 10 なら文字番号で描く。pdynull: lpDx が NULL なのに ETO_PDY（S-26 の確認）
+	auto injDraw = [&](const char* tag, bool gi, UINT opt) {
+		const wchar_t* s = L"\u6F22\u5B57\u6587\u5B57\u5E45\u306E\u8A66\u9A13"; const int n = 8;
+		Canvas c; c.Create(600, 60);
+		for (int i = 0; i < c.w * c.h; ++i) c.bits[i] = 0xFFFFFF;
+		LOGFONTW lf = {}; lf.lfHeight = -16; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, cases.back().face.c_str(), LF_FACESIZE);
+		SelectObject(c.dc, CreateFontIndirectW(&lf)); SetBkMode(c.dc, TRANSPARENT);
+		WORD g[8]; GetGlyphIndicesW(c.dc, s, n, g, 0);
+		g_injCalls = 0;
+		const BOOL r = ExtTextOutW(c.dc, 8, 8, opt | (gi ? ETO_GLYPH_INDEX : 0), nullptr, gi ? (LPCWSTR)g : s, n, nullptr);
+		GdiFlush();
+		int ink = 0; for (int i = 0; i < c.w * c.h; ++i) ink += (c.bits[i] & 0xFFFFFF) != 0xFFFFFF;
+		printf("INJ %s returned %d calls %d ink %d hash %016llx\n", tag, r, g_injCalls, ink, (unsigned long long)HashCanvas(c).hash);
+		fflush(stdout); ExitProcess(0);
+	};
+	if (speed == L"plaininject") injDraw("gdi", rounds >= 10, 0);
+	if (speed == L"plainpdynull") injDraw("gdi", false, ETO_PDY);
 
 	HMODULE hCore = LoadLibraryW(dllPath.c_str());
 	if (hCore) g_s24dump = (PFN_S24Dump)GetProcAddress(hCore, "S24Dump");
@@ -967,6 +1018,13 @@ int wmain(int argc, wchar_t** argv)
 	std::vector<Result> mt(cases.size());
 
 	if (speed == L"baddx") badDx();
+	if (speed == L"pdynull") injDraw("pdynull", false, ETO_PDY);
+	if (speed == L"inject") {
+		g_injMode = rounds % 10 - 1;
+		const int a = PatchIat(hCore, "GetTextExtentExPointW", (void*)InjW), b = PatchIat(hCore, "GetTextExtentExPointI", (void*)InjI);
+		if (!a || !b) { printf("FAIL: IAT %d %d\n", a, b); fflush(stdout); ExitProcess(1); }
+		char tag[32]; sprintf_s(tag, "mode%d%s", g_injMode, rounds >= 10 ? " glyph" : ""); injDraw(tag, rounds >= 10, 0);
+	}
 	if (speed == L"odd") {
 		// 使い捨て: 幅が特別になる設定（S-24 b の誤判定を見る）。1 本だけで描く
 		const wchar_t* comb = L"e\u0301a\u0308o\u0302x";
