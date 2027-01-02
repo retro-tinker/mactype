@@ -801,7 +801,8 @@ int wmain(int argc, wchar_t** argv)
 		const bool lockExt = app || speed.find(L"lock") != std::wstring::npos, lockCw = speed == L"gdimixlock2";
 		std::vector<std::vector<LONG>> appCx(threads);
 		const int nLines = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine);
-		struct Got { int n; BOOL ok; int v[64]; int w[64]; };
+		struct Got { int n; BOOL ok; int v[64]; int w[64]; int re; };   // re: 0 測り直さない / 1 正常になった / 2 同じ値 / 3 2 回目もおかしい
+		auto isWild = [](const int* v, int n) { for (int q = 0; q < n; ++q) { const long long a = (long long)v[q] - (q ? v[q - 1] : 0); if (a > 0x7FFF || a < -0x7FFF) return true; } return false; };
 		std::vector<std::vector<Got>> got(threads, std::vector<Got>(nLines * rounds));
 		auto measure = [&](HDC dc, int line, Got& g, bool useLock) {
 			const size_t i = (size_t)line * kSweepPerLine;
@@ -810,6 +811,15 @@ int wmain(int argc, wchar_t** argv)
 			SIZE p = {};
 			if (useLock && lockExt) AcquireSRWLockExclusive(&lk);
 			g.ok = GetTextExtentExPointW(dc, g_sweepText.c_str() + i, g.n, 0, nullptr, g.v, &p);
+			g.re = 0;
+			if (app && g.ok && isWild(g.v, g.n)) {
+				int again[64] = {};
+				const BOOL ok2 = GetTextExtentExPointW(dc, g_sweepText.c_str() + i, g.n, 0, nullptr, again, &p);
+				if (!ok2) g.re = 3;
+				else if (isWild(again, g.n)) g.re = memcmp(again, g.v, g.n * sizeof(int)) ? 3 : 2;
+				else g.re = 1;
+				if (g.re == 1) memcpy(g.v, again, g.n * sizeof(int));
+			}
 			if (useLock && lockExt) ReleaseSRWLockExclusive(&lk);
 			if (mix) for (int q = 0; q < g.n; ++q) {
 				if (useLock && lockCw) AcquireSRWLockExclusive(&lk);
@@ -873,11 +883,60 @@ int wmain(int argc, wchar_t** argv)
 		}
 		int appBad = 0;
 		for (auto& v : appCx) for (size_t x = 0; x < v.size(); ++x) if (v[x] != ref[x % nLines].v[ref[x % nLines].n - 1]) ++appBad;
+		int re[4] = {}, reStillWrong = 0;
+		for (int t = 0; t < threads; ++t) for (int x = 0; x < nLines * rounds; ++x) {
+			const Got& g = got[t][x]; if (!g.n) continue;
+			++re[g.re];
+			if (g.re == 1 && memcmp(g.v, ref[x % nLines].v, g.n * sizeof(int))) ++reStillWrong;
+		}
+		if (app) printf("GDI REMEASURE none %d fixed %d same %d stillwild %d fixedbutwrong %d\n", re[0], re[1], re[2], re[3], reStillWrong);
 		if (app) printf("GDI APP wrong GetTextExtentPoint32W %d\n", appBad);
 		printf("GDI COUNT %ls calls %d wild %d plausible %d false %d late %d cwcalls %d cwbad %d\n", speed.c_str(), calls, wild, plausible, fals, late, cwCalls, cwBad);
 		fflush(stdout);
 		ExitProcess(0);
 	}
+
+	// 使い捨て: アプリが渡す lpDx がおかしい場合（S-25 の調査）。1 プロセスで 1 通りだけ描く。--rounds が番号
+	auto badDx = [&]() {
+		const wchar_t* s = L"\u6F22\u5B57\u30C6\u30B9\u30C8ABCDE";
+		const int n = 10;
+		const unsigned G[] = { 0x08000000, 0x20000000, 0x2BB02970, 0x2EC1F161, 0x3FFFFFFF, 0x51001A3D, 0x60000000, 0x7FFFFFF0 };
+		const int nG = 8, nP = 7, id = rounds - 1;
+		int dx[10];
+		for (int i = 0; i < n; ++i) dx[i] = i < 5 ? 20 : 11;
+		char name[80];
+		if (id < nG * nP) {
+			const int g = (int)G[id % nG];
+			switch (id / nG) {
+			case 0: dx[0] = -g; dx[1] = g; strcpy_s(name, "[0]=-G [1]=+G"); break;
+			case 1: dx[0] = g; dx[1] = -g; strcpy_s(name, "[0]=+G [1]=-G"); break;
+			case 2: dx[0] = -g; strcpy_s(name, "[0]=-G"); break;
+			case 3: dx[0] = g; strcpy_s(name, "[0]=+G"); break;
+			case 4: dx[5] = g; dx[6] = -g; strcpy_s(name, "[5]=+G [6]=-G"); break;
+			case 5: dx[5] = -g; strcpy_s(name, "[5]=-G"); break;
+			case 6: dx[n - 1] = g; strcpy_s(name, "[last]=+G"); break;
+			}
+			printf("BADDX %d %s G=0x%08X\n", id + 1, name, (unsigned)g);
+		} else {   // 初期化し忘れた配列を模した乱数
+			unsigned x = 2463534242u + id * 7919u;
+			for (int i = 0; i < n; ++i) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; dx[i] = (int)x; }
+			printf("BADDX %d random\n", id + 1);
+		}
+		fflush(stdout);
+		Canvas c; c.Create(800, 100);
+		for (int i = 0; i < 800 * 100; ++i) c.bits[i] = 0xFFFFFF;
+		LOGFONTW lf = {}; lf.lfHeight = -20; lf.lfCharSet = DEFAULT_CHARSET;
+		lstrcpynW(lf.lfFaceName, cases.back().face.c_str(), LF_FACESIZE);
+		HFONT f = CreateFontIndirectW(&lf); SelectObject(c.dc, f);
+		SetBkMode(c.dc, TRANSPARENT);
+		const BOOL r = ExtTextOutW(c.dc, 8, 8, 0, nullptr, s, n, dx);
+		GdiFlush();
+		int ink = 0; for (int i = 0; i < 800 * 100; ++i) ink += (c.bits[i] & 0xFFFFFF) != 0xFFFFFF;
+		printf("BADDX %d returned %d ink %d\n", id + 1, r, ink);
+		fflush(stdout);
+		ExitProcess(0);
+	};
+	if (speed == L"plainbaddx") badDx();
 
 	HMODULE hCore = LoadLibraryW(dllPath.c_str());
 	if (hCore) g_s24dump = (PFN_S24Dump)GetProcAddress(hCore, "S24Dump");
@@ -907,6 +966,54 @@ int wmain(int argc, wchar_t** argv)
 	int failures = 0;
 	std::vector<Result> mt(cases.size());
 
+	if (speed == L"baddx") badDx();
+	if (speed == L"odd") {
+		// 使い捨て: 幅が特別になる設定（S-24 b の誤判定を見る）。1 本だけで描く
+		const wchar_t* comb = L"e\u0301a\u0308o\u0302x";
+		const wchar_t* kana = L"\u304B\u3099\u304D\u3099\u306F\u309A\u3042";
+		const wchar_t* viet = L"Tie\u0302\u0301ng Vie\u0323\u0302t";
+		const wchar_t* kan = L"\u6F22\u5B57";
+		struct Odd { const char* name; const wchar_t* face; int h; const wchar_t* s; int extra; int just; int win; bool gi; };
+		const wchar_t* jp = cases.back().face.c_str();
+		const Odd odd[] = {
+			{ "combining latin SegoeUI", L"Segoe UI", -24, comb }, { "combining latin Arial", L"Arial", -24, comb }, { "combining latin Times", L"Times New Roman", -40, comb },
+			{ "combining kana", jp, -24, kana }, { "combining kana YuGothic", L"Yu Gothic", -24, kana }, { "combining viet", L"Segoe UI", -24, viet }, { "combining only", L"Segoe UI", -24, L"\u0301\u0308\u0302" },
+			{ "ZWJ and controls", L"Segoe UI", -24, L"a\u200Db\u200Cc\u200B" },
+			{ "extra -3", L"Segoe UI", -24, L"Spacing", -3 }, { "extra -16", L"Segoe UI", -24, L"Spacing", -16 }, { "extra -100", L"Segoe UI", -24, L"Spacing", -100 }, { "extra -100 kanji", jp, -24, L"\u6F22\u5B57\u6587\u5B57", -100 },
+			{ "extra +50", L"Segoe UI", -24, L"Spacing", 50 }, { "extra +40000", L"Segoe UI", -24, L"Sp", 40000 }, { "extra -40000", L"Segoe UI", -24, L"Spa", -40000 },
+			{ "height 300", jp, -300, kan }, { "height 2000", jp, -2000, kan }, { "height 4000", L"Arial", -4000, L"W" }, { "height 30000", L"Arial", -30000, L"Wi" }, { "height 60000", L"Arial", -60000, L"Wi" },
+			{ "justify 30", L"Segoe UI", -24, L"a b c", 0, 30 }, { "justify 40000", L"Segoe UI", -24, L"a b", 0, 40000 },
+			{ "logical x100", jp, -2400, kan, 0, 0, 100 }, { "logical x3000", jp, -72000, kan, 0, 0, 3000 }, { "logical x3000 latin", L"Segoe UI", -72000, L"Wide", 0, 0, 3000 },
+			{ "glyph index", L"Segoe UI", -24, L"Glyphs", 0, 0, 0, true }, { "glyph index extra -16", L"Segoe UI", -24, L"Glyphs", -16, 0, 0, true }, { "glyph index extra +40000", L"Segoe UI", -24, L"Gl", 40000, 0, 0, true },
+			{ "glyph index height 300", jp, -300, kan, 0, 0, 0, true },
+		};
+		for (const Odd& o : odd) {
+			Canvas c; c.Create(900, 400);
+			for (int i = 0; i < c.w * c.h; ++i) c.bits[i] = 0xFFFFFF;
+			if (o.win) { SetMapMode(c.dc, MM_ANISOTROPIC); SetWindowExtEx(c.dc, o.win * 100, o.win * 100, nullptr); SetViewportExtEx(c.dc, 100, 100, nullptr); }
+			LOGFONTW lf = {}; lf.lfHeight = o.h; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, o.face, LF_FACESIZE);
+			HFONT f = CreateFontIndirectW(&lf); HGDIOBJ of = SelectObject(c.dc, f);
+			SetBkMode(c.dc, TRANSPARENT);
+			if (o.extra) SetTextCharacterExtra(c.dc, o.extra);
+			if (o.just) SetTextJustification(c.dc, o.just, 1);
+			const int n = (int)wcslen(o.s);
+			WORD gi[32] = {}; const wchar_t* str = o.s;
+			if (o.gi) { GetGlyphIndicesW(c.dc, o.s, n, gi, 0); str = (const wchar_t*)gi; }
+			int v[2][32] = {}; SIZE p = {}; BOOL ok[2];
+			for (int q = 0; q < 2; ++q) ok[q] = o.gi ? GetTextExtentExPointI(c.dc, gi, n, 0, nullptr, v[q], &p) : GetTextExtentExPointW(c.dc, str, n, 0, nullptr, v[q], &p);
+			int mn = 1 << 30, mx = -(1 << 30);
+			for (int q = 0; q < n; ++q) { const int a = v[0][q] - (q ? v[0][q - 1] : 0); mn = std::min<int>(mn, a); mx = std::max<int>(mx, a); }
+			const int u = o.win ? o.win : 1;
+			ExtTextOutW(c.dc, 300 * u, 20 * u, o.gi ? ETO_GLYPH_INDEX : 0, nullptr, str, n, nullptr);
+			GdiFlush();
+			int ink = 0; for (int i = 0; i < c.w * c.h; ++i) ink += (c.bits[i] & 0xFFFFFF) != 0xFFFFFF;
+			printf("ODD %s: width %d..%d rule %s repeat %s ink %d hash %016llx\n", o.name, mn, mx, (mx > 0x7FFF || mn < -0x7FFF) ? "FIRES" : "quiet",
+				ok[0] && ok[1] && !memcmp(v[0], v[1], sizeof(v[0])) ? "same" : "DIFFERS", ink, (unsigned long long)HashCanvas(c).hash);
+			fflush(stdout);
+			SelectObject(c.dc, of); DeleteObject(f); c.Destroy();
+		}
+		ExitProcess(0);
+	}
 	if (!speed.empty()) {
 		// ---- 使い捨て（test/p05-speed）: 複数スレッドの速度を、周ごと・条件ごとに測る
 		const int n = (int)cases.size() - 1;   // 最後の漢字 2400 字は除く
