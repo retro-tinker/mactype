@@ -30,6 +30,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <atomic>
+#include <algorithm>
 #include <vector>
 
 // ---------------------------------------------------------------- 文字列
@@ -133,6 +135,10 @@ static std::string Hex(uint64_t v)
 
 static std::wstring g_symPath;   // PDB を探すフォルダ（DLL の置き場所）
 static volatile LONG g_crashing = 0;
+static volatile LONG g_round = -1;      // 使い捨て: 落ちたのが何周目か
+static ULONGLONG g_mtStart = 0;
+typedef const char* (*PFN_S24Dump)(int);
+static PFN_S24Dump g_s24dump = nullptr;
 
 // 落ちたスレッドの呼び出し履歴を、PDB があれば関数名と行番号つきで出す
 static void PrintStack(const CONTEXT* ctxIn)
@@ -211,7 +217,25 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
 		printf("  access violation: %s address %p\n",
 			er->ExceptionInformation[0] == 0 ? "read" : (er->ExceptionInformation[0] == 1 ? "write" : "execute"),
 			(void*)er->ExceptionInformation[1]);
+	{	// 使い捨て: レジスタと、落ちた場所
+		const CONTEXT* c = ep->ContextRecord;
+		printf("  round %ld, %llu ms after the threads started\n", g_round, GetTickCount64() - g_mtStart);
+#ifdef _WIN64
+		printf("  REG rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  REG rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n  REG r8=%016llx r9=%016llx r10=%016llx r11=%016llx\n  REG r12=%016llx r13=%016llx r14=%016llx r15=%016llx\n",
+			c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp, c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
+		const ULONG_PTR sp = c->Rsp;
+#else
+		printf("  REG eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx esp=%08lx\n",
+			c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+		const ULONG_PTR sp = c->Esp;
+#endif
+		for (int i = 0; i < 40; i += 4) {
+			const ULONG_PTR* q = (const ULONG_PTR*)sp + i;
+			printf("  STK +%03x %p %p %p %p\n", (unsigned)(i * sizeof(void*)), (void*)q[0], (void*)q[1], (void*)q[2], (void*)q[3]);
+		}
+	}
 	fflush(stdout);
+	if (g_s24dump) { fputs(g_s24dump(1), stdout); fflush(stdout); }
 	PrintStack(ep->ContextRecord);
 	if (g_out) {
 		fprintf(g_out, "# CRASH: exception 0x%08lx module %s\n", (unsigned long)er->ExceptionCode, ToUtf8(mod).c_str());
@@ -665,6 +689,7 @@ int wmain(int argc, wchar_t** argv)
 	std::vector<std::wstring> addFonts, extraJP;
 	int repeat = 1, threads = 0, rounds = 3;
 	bool listFonts = false, gdiCheck = true;
+	std::wstring speed;   // 使い捨て（test/p05-speed）: same / spread / mixed
 	for (int i = 1; i < argc; ++i) {
 		std::wstring a = argv[i];
 		auto next = [&]() -> std::wstring { if (i + 1 >= argc) { Usage(); exit(4); } return argv[++i]; };
@@ -674,6 +699,7 @@ int wmain(int argc, wchar_t** argv)
 		else if (a == L"--threads") threads = _wtoi(next().c_str());
 		else if (a == L"--rounds") rounds = _wtoi(next().c_str());
 		else if (a == L"--add-font") addFonts.push_back(next());
+		else if (a == L"--speed") speed = next();
 		else if (a == L"--jp-face") extraJP.push_back(next());
 		else if (a == L"--list-fonts") listFonts = true;
 		else if (a == L"--no-gdi-check") gdiCheck = false;
@@ -762,7 +788,65 @@ int wmain(int argc, wchar_t** argv)
 		Info("dll %s (%lu bytes)", ToUtf8(dllPath).c_str(), fa.nFileSizeLow);
 	}
 	const double tl0 = NowMs();
+	if (speed == L"gdiext" || speed == L"gdiextlock") {
+		// 使い捨て（test/s24-trace）: MacType なしで、8 スレッドが同時に GetTextExtentExPointW を呼ぶ。newdx と同じ使い方
+		const Case& k = cases.back();
+		Barrier bar(threads);
+		SRWLOCK lk = SRWLOCK_INIT;
+		std::atomic<int> calls{ 0 }, badCalls{ 0 }, falseCalls{ 0 }, retryBad{ 0 };
+		std::mutex pm;
+		const bool lock = speed == L"gdiextlock";
+		auto worker = [&](int t) {
+			Canvas c;
+			if (!c.Create(k.w, k.h)) return;
+			LOGFONTW lf = {};
+			lf.lfHeight = k.height; lf.lfWeight = k.weight; lf.lfCharSet = DEFAULT_CHARSET;
+			lstrcpynW(lf.lfFaceName, k.face.c_str(), LF_FACESIZE);
+			bar.Wait();
+			for (int rd = 0; rd < rounds; ++rd) {
+				HFONT f = CreateFontIndirectW(&lf);
+				HGDIOBJ of = SelectObject(c.dc, f);
+				for (size_t i = 0; i < g_sweepText.size(); i += kSweepPerLine) {
+					int n = (int)std::min<size_t>(kSweepPerLine, g_sweepText.size() - i);
+					int v[64]; SIZE p = {};
+					for (int q = 0; q < 64; ++q) v[q] = 0x2BB00000 | q;
+					if (lock) AcquireSRWLockExclusive(&lk);
+					BOOL ok = GetTextExtentExPointW(c.dc, g_sweepText.c_str() + i, n, 0, nullptr, v, &p);
+					if (lock) ReleaseSRWLockExclusive(&lk);
+					++calls;
+					if (!ok) { ++falseCalls; continue; }
+					int bad = 0, first = -1;
+					for (int q = 0; q < n; ++q)
+						if (v[q] < 0 || v[q] > 99999 || (q && v[q] < v[q - 1])) { ++bad; if (first < 0) first = q; }
+					if (!bad) continue;
+					++badCalls;
+					int w[64]; SIZE p2 = {};
+					for (int q = 0; q < 64; ++q) w[q] = 0x2BB00000 | q;
+					BOOL ok2 = GetTextExtentExPointW(c.dc, g_sweepText.c_str() + i, n, 0, nullptr, w, &p2);
+					int bad2 = 0;
+					for (int q = 0; q < n; ++q) if (w[q] < 0 || w[q] > 99999) ++bad2;
+					if (!ok2 || bad2) ++retryBad;
+					std::lock_guard<std::mutex> g(pm);
+					if (badCalls <= 2) {
+						printf("GDIEXT EVENT thread %d round %d line %d n %d bad %d first %d size %ld,%ld retry %d bad %d size %ld\n   ", t, rd, (int)(i / kSweepPerLine), n, bad, first, p.cx, p.cy, ok2, bad2, p2.cx);
+						for (int q = 0; q < n; ++q) printf((v[q] < 0 || v[q] > 99999) ? " 0x%08X" : " %d", v[q]);
+						printf("\n");
+					}
+				}
+				SelectObject(c.dc, of); DeleteObject(f);
+			}
+			c.Destroy();
+		};
+		std::vector<std::thread> ths;
+		for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
+		for (auto& th : ths) th.join();
+		printf("GDIEXT COUNT %ls calls %d bad %d false %d retryBad %d\n", speed.c_str(), calls.load(), badCalls.load(), falseCalls.load(), retryBad.load());
+		fflush(stdout);
+		ExitProcess(0);
+	}
+
 	HMODULE hCore = LoadLibraryW(dllPath.c_str());
+	if (hCore) g_s24dump = (PFN_S24Dump)GetProcAddress(hCore, "S24Dump");
 	const double tl1 = NowMs();
 	if (!hCore) {
 		Fail("LoadLibrary failed, error %lu", GetLastError());
@@ -788,6 +872,128 @@ int wmain(int argc, wchar_t** argv)
 
 	int failures = 0;
 	std::vector<Result> mt(cases.size());
+
+	if (!speed.empty()) {
+		// ---- 使い捨て（test/p05-speed）: 複数スレッドの速度を、周ごと・条件ごとに測る
+		const int n = (int)cases.size() - 1;   // 最後の漢字 2400 字は除く
+		if (speed == L"same" || speed == L"spread") {
+			// same: 全スレッドが同じケースを同時に描く（ふつうの T-01 と同じ）。spread: 開始位置をずらし、別々のケースを描く
+			const bool same = speed == L"same";
+			std::vector<std::vector<double>> draw(rounds, std::vector<double>(threads));
+			std::vector<double> start(rounds + 1);
+			Barrier bar(threads);
+			auto worker = [&](int t) {
+				CanvasSet cs;
+				for (int r = 0; r < rounds; ++r) {
+					bar.Wait();
+					if (t == 0) start[r] = NowMs();
+					for (int i = 0; i < n; ++i) {
+						if (same) bar.Wait();
+						const Case& k = cases[same ? i : (i + n / threads * t) % n];
+						draw[r][t] += DrawCase(k, *cs.Get(k.w, k.h)).drawMs;
+					}
+				}
+				bar.Wait();
+				if (t == 0) start[rounds] = NowMs();
+			};
+			std::vector<std::thread> ths;
+			for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
+			for (auto& th : ths) th.join();
+			for (int r = 0; r < rounds; ++r) {
+				double sum = 0;
+				for (double d : draw[r]) sum += d;
+				printf("SPEED %ls round%d wall %.1f draw %.1f\n", speed.c_str(), r + 1, start[r + 1] - start[r], sum);
+			}
+		} else if (speed == L"sweepsame" || speed == L"sweepdiff") {
+			// 漢字 2400 字だけを描く（間引きで、毎周ほとんどの文字がキャッシュにない）。
+			// sweepsame: 全スレッドが同じ大きさで同時に描く（ふつうの T-01 と同じ）。sweepdiff: スレッドごとに大きさを変える
+			const bool same = speed == L"sweepsame";
+			volatile LONG* adds = (volatile LONG*)GetProcAddress(GetModuleHandleW(dllPath.c_str()), "g_t01_adds");
+			Barrier bar(threads);
+			std::vector<double> draw(threads);
+			std::vector<std::vector<uint64_t>> hashes(rounds, std::vector<uint64_t>(threads));
+			auto worker = [&](int t) {
+				CanvasSet cs;
+				Case k = cases[n];
+				if (!same) k.height = -(14 + t);
+				k.w = kSweepPerLine * (-k.height) + 40;
+				k.h = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine) * (-k.height + 6) + 20;
+				for (int r = 0; r < rounds; ++r) {
+					if (same) bar.Wait();
+					if (t == 0) g_round = r;
+					const Result res = DrawCase(k, *cs.Get(k.w, k.h));
+					draw[t] += res.drawMs;
+					hashes[r][t] = res.hash;
+				}
+			};
+			const LONG a0 = adds ? *adds : 0;
+			g_mtStart = GetTickCount64();
+			const double t0 = NowMs();
+			std::vector<std::thread> ths;
+			for (int t = 0; t < threads; ++t) ths.emplace_back(worker, t);
+			for (auto& th : ths) th.join();
+			const double el = NowMs() - t0;
+			double sum = 0;
+			for (double d : draw) sum += d;
+			printf("SPEED %ls time wall %.1f draw %.1f\n", speed.c_str(), el, sum);
+			printf("SPEED %ls adds wall %ld draw 0\n", speed.c_str(), adds ? *adds - a0 : -1);
+			if (same) {
+				// 1 本になってから描き直したものを正解として、画素の違うものを数える
+				CanvasSet cs;
+				Case k = cases[n];
+				k.w = kSweepPerLine * (-k.height) + 40;
+				k.h = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine) * (-k.height + 6) + 20;
+				const uint64_t ref = DrawCase(k, *cs.Get(k.w, k.h)).hash;
+				for (int r = 0; r < rounds; ++r) {
+					int bad = 0;
+					for (uint64_t h : hashes[r]) bad += h != ref;
+					printf("PIXELS round %d bad %d of %d ref %016llx\n", r + 1, bad, threads, (unsigned long long)ref);
+				}
+			}
+			if (g_s24dump) fputs(g_s24dump(0), stdout);
+		} else {
+			// mixed: 2 本はキャッシュに載った文字だけを描き、その間ずっと、別の 2 本が新しい文字をラスタライズする
+			{
+				CanvasSet cs;
+				for (int i = 0; i < n; ++i) DrawCase(cases[i], *cs.Get(cases[i].w, cases[i].h));
+			}
+			std::atomic<bool> stop{ false };
+			std::atomic<int> coldDone{ 0 };
+			auto cold = [&](int t) {
+				for (int j = t; !stop; j += 2) {
+					CanvasSet cs;
+					Case k = cases[n];
+					k.height = -(20 + j % 30);
+					k.weight = (j / 30 % 2) ? FW_BOLD : FW_NORMAL;
+					k.w = kSweepPerLine * (-k.height) + 40;
+					k.h = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine) * (-k.height + 6) + 20;
+					DrawCase(k, *cs.Get(k.w, k.h));
+					++coldDone;
+				}
+			};
+			double draw[2] = {};
+			auto warm = [&](int t) {
+				CanvasSet cs;
+				for (int r = 0; r < rounds; ++r)
+					for (int i = 0; i < n; ++i) {
+						const Case& k = cases[(i + n / 2 * t) % n];
+						draw[t] += DrawCase(k, *cs.Get(k.w, k.h)).drawMs;
+					}
+			};
+			std::thread c0(cold, 0), c1(cold, 1);
+			Sleep(300);
+			const double t0 = NowMs();
+			std::thread w0(warm, 0), w1(warm, 1);
+			w0.join(); w1.join();
+			const double el = NowMs() - t0;
+			const int done = coldDone;
+			stop = true; c0.join(); c1.join();
+			printf("SPEED mixed warm wall %.1f draw %.1f\n", el, draw[0] + draw[1]);
+			printf("SPEED mixed cold wall %.3f draw %.3f\n", el / (done ? done : 1), 0.0);   // 新しい文字の側: 1 枚あたり
+		}
+		fflush(stdout);
+		ExitProcess(0);
+	}
 
 	if (threads == 0) {
 		// ---- 単スレッド
