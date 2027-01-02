@@ -46,9 +46,9 @@ foreach ($v in $variants.Keys) { foreach ($who in $src.Keys) {
 } }
 
 # 1b. プロセスで最初の描画が、回ごとに揺れるか（base だけでも起きるか）
-foreach ($v in 'def', 'shadowL', 'ggo') { foreach ($cold in $true, $false) {
+foreach ($v in 'def', 'shadowL', 'ggo') { foreach ($cold in $false) {
     $tally = @{}; $shown = 0
-    for ($i = 1; $i -le 250; $i++) { foreach ($who in $(if ($i % 2) { 'base', 'head' } else { 'head', 'base' })) {
+    for ($i = 1; $i -le 400; $i++) { foreach ($who in $(if ($i % 2) { 'base', 'head' } else { 'head', 'base' })) {
         $d = $dll["$who-$v"]
         if ($cold) {   # 毎回、新しいフォルダに置いた DLL を初めて読む（1 回目の試験と同じ）
             $dir = Join-Path $OutDir "cold\$v-$who-$i"; New-Item -ItemType Directory -Force $dir | Out-Null

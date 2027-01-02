@@ -1050,19 +1050,7 @@ int wmain(int argc, wchar_t** argv)
 			out += line; ++total;
 			return ink;
 		};
-		if (speed == L"first") {   // プロセスで最初の 1 回と、同じものを続けて 2 回。画素が回ごとに揺れるか
-			LOGFONTW lf = {}; lf.lfHeight = -13; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, L"Segoe UI", LF_FACESIZE);
-			SelectObject(c.dc, CreateFontIndirectW(&lf));
-			{ SIZE z = {}; INT ext[8] = {}; GetTextExtentExPointW(c.dc, la, 5, 0, nullptr, ext, &z); }   // 1 回目の edge と同じ順番にする
-			std::vector<uint32_t> shot[3]; unsigned long long h[3];
-			for (int q = 0; q < 3; ++q) { draw("first", q, 0, L"Segoe UI", la, 40, 0, nullptr, nullptr); h[q] = HashCanvas(c).hash; shot[q].assign(c.bits, c.bits + W * H); }
-			int d = 0, x0 = W, x1 = -1;
-			for (int i = 0; i < W * H; ++i) if (shot[0][i] != shot[2][i]) { ++d; x0 = std::min<int>(x0, i % W); x1 = std::max<int>(x1, i % W); }
-			if (d) for (int y = 0, left = 24; y < H; ++y) for (int x = 0; x < W && left; ++x) if (shot[0][y * W + x] != shot[2][y * W + x]) { --left; printf("FIRSTPX %d,%d %06x then %06x\n", x, y, shot[0][y * W + x] & 0xFFFFFF, shot[2][y * W + x] & 0xFFFFFF); }
-			printf("FIRST %016llx %016llx %016llx diffpixels %d x %d..%d\n", h[0], h[1], h[2], d, x0, x1);
-			fflush(stdout); ExitProcess(0);
-		}
-		for (const EF& e : fs) {   // 2 文字。後ろの細い文字を左へ戻して、前の文字が作業用ビットマップの右端をまたぐようにする
+		if (speed != L"first") for (const EF& e : fs) {   // 2 文字。後ろの細い文字を左へ戻して、前の文字が作業用ビットマップの右端をまたぐようにする
 			LOGFONTW lf = {}; lf.lfHeight = e.h; lf.lfItalic = e.italic; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, e.face, LF_FACESIZE);
 			HFONT f = CreateFontIndirectW(&lf); HGDIOBJ of = SelectObject(c.dc, f);
 			const wchar_t* lead = wcsstr(e.face, L"Emoji") ? L"\u2600\u2764\u263A\u2B50\u26A1" : L"ABDEFHKLMNPRTUWbhkmn\u56FD\u56DE\u65E5\u76EE\u6F22\u5B57\u6A2A\u5185";
@@ -1079,6 +1067,15 @@ int wmain(int argc, wchar_t** argv)
 			const int n = (int)wcslen(s); SIZE z = {}; INT ext[8] = {}, dx[8];
 			GetTextExtentExPointW(c.dc, s, n, 0, nullptr, ext, &z);
 			for (int i = n - 1; i > 0; --i) ext[i] -= ext[i - 1];
+			if (speed == L"first" && s == ja) {   // 漢字を借りる書体で、漢字を初めて描いた 1 回と、続けて 2 回。回ごとに揺れるか（1 回目の edge と同じ順番）
+				std::vector<uint32_t> shot[3]; unsigned long long h[3];
+				for (int q = 0; q < 3; ++q) { draw("first", q, 0, e.face, s, 40, 0, nullptr, nullptr); h[q] = HashCanvas(c).hash; shot[q].assign(c.bits, c.bits + W * H); }
+				int d = 0, x0 = W, x1 = -1;
+				for (int i = 0; i < W * H; ++i) if (shot[0][i] != shot[2][i]) { ++d; x0 = std::min<int>(x0, i % W); x1 = std::max<int>(x1, i % W); }
+				if (d) for (int y = 0, left = 24; y < H; ++y) for (int x = 0; x < W && left; ++x) if (shot[0][y * W + x] != shot[2][y * W + x]) { --left; printf("FIRSTPX %d,%d %06x then %06x\n", x, y, shot[0][y * W + x] & 0xFFFFFF, shot[2][y * W + x] & 0xFFFFFF); }
+				printf("FIRST %016llx %016llx %016llx diffpixels %d x %d..%d widths %d %d %d %d %d\n", h[0], h[1], h[2], d, x0, x1, ext[0], ext[1], ext[2], ext[3], ext[4]);
+				fflush(stdout); ExitProcess(0);
+			}
 			const int full = draw("full", 0, 0, e.face, s, 40, 0, nullptr, nullptr);
 			auto count = [&](int ink) { if (ink > 0 && ink < full) ++cut; };
 			for (int x = -z.cx - 6; x <= 6; ++x) count(draw("dcL", x, 0, e.face, s, x, 0, nullptr, nullptr));                 // 画面の左端
