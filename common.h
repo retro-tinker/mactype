@@ -133,6 +133,7 @@ public:
 		CS_DWRITE,
 		CS_DCRELATION,
 		CS_TLSDATA,	// S-03: the list of per-thread data (CTlsData::pArray) and TLSDCArray
+		CS_TEXTEXTENT,	// S-24: GetTextExtentExPointW/I in IMPL_ExtTextOutW
 	};
 	CCriticalSectionLock(int index=CS_LIBRARY):
 	  m_index(index)

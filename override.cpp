@@ -1158,6 +1158,8 @@ BOOL WINAPI IMPL_ExtTextOutW(HDC hdc, int nXStart, int nYStart, UINT fuOptions, 
 		newdx.Allocate(cbString);
 		SIZE p = { 0 };
 		BOOL r = false;
+		// S-24: GDI returns TRUE with wrong widths (0 or garbage) when threads measure the same new characters at the same time.
+		CCriticalSectionLock __lockExtent(CCriticalSectionLock::CS_TEXTEXTENT);
 		if (fuOptions & ETO_GLYPH_INDEX)
 			r = GetTextExtentExPointI(hdc, (LPWORD)lpString, cbString, 0, NULL, newdx, &p);
 		else
