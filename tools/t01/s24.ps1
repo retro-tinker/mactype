@@ -26,12 +26,14 @@ $stat = @{}
 function Add([string]$k, [int]$n = 1) { $script:stat[$k] = [int]$script:stat[$k] + $n }
 
 # 1. GDI だけ（MacType の DLL を読まない）
-foreach ($mode in 'gdiext', 'gdiextlock', 'gdimix', 'gdimixlock1', 'gdimixlock2') {
+foreach ($mode in 'gdiext', 'gdiextlock', 'gdiapp') {
     $shown = 0
     for ($i = 1; $i -le $Runs; $i++) {
         $a = @('--dll', $dlls['head'], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', $mode) + $FontArgs
         $out = & $Tool @a
         Add "$mode runs"
+        $w = $out | Where-Object { $_ -match '^GDI APP wrong' } | Select-Object -Last 1
+        if ($w -match '(\d+)$') { Add "$mode app-wrong" $Matches[1] }
         if ($LASTEXITCODE -ne 0) { Add "$mode exit!=0"; Write-Host "BAD $mode $i exit $LASTEXITCODE"; $out | Write-Host }
         $c = $out | Where-Object { $_ -match '^GDI COUNT' } | Select-Object -Last 1
         if ($c -match 'calls (\d+) wild (\d+) plausible (\d+) false (\d+) late (\d+) cwcalls (\d+) cwbad (\d+)') {
@@ -42,33 +44,31 @@ foreach ($mode in 'gdiext', 'gdiextlock', 'gdimix', 'gdimixlock1', 'gdimixlock2'
     }
 }
 
-# 2. MacType あり。S24_MODE: 0 素のまま / 1 GetTextExtentExPoint だけロック / 2 GetCharWidth32W も / 3 値を調べて呼び直す
-$shownEv = @{}
+# 2. MacType あり。素のままの base（directwrite）と head（S-24 の修正入り）を、同じ回数ずつ、先後を入れ替えながら
+$shown = @{}
 for ($i = 1; $i -le $Runs; $i++) {
-    $order = 0, 1, 2, 3
-    for ($q = 0; $q -lt 4; $q++) {
-        $m = $order[($q + $i) % 4]; $label = "mode$m"
-        $env:S24_MODE = "$m"
-        $a = @('--dll', $dlls['head'], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', 'sweepsame') + $FontArgs
-        $out = & $Tool @a
-        $code = $LASTEXITCODE
-        Add "$label runs"
-        if ($code -ne 0) { Add "$label crash" }
-        $ev = @($out | Where-Object { $_ -match '^S24 EVENT' })
-        foreach ($e in $ev) { Add "$label event[$(($e -replace '^S24 EVENT ', '') -replace ':.*$|,.*$', '')]" }
-        $pix = 0
-        foreach ($l in $out) { if ($l -match '^PIXELS round (\d+) bad (\d+)') { Add "$label pixbad-round$($Matches[1])" $Matches[2]; $pix += [int]$Matches[2] } }
-        if ($pix) { Add "$label runs-with-bad-pixels"; if (-not $ev) { Add "$label bad-pixels-without-event" } }
-        if ($code -ne 0 -and -not $ev) { Add "$label crash-without-event" }
-        if ($code -ne 0 -or $ev -or $pix) {
-            $shownEv[$label] = [int]$shownEv[$label] + 1
-            if ($shownEv[$label] -le 10 -or ($code -ne 0 -and -not $ev)) {
-                Write-Host "==== $label run $i exit $code events $($ev.Count) badpixels $pix"
-                $out | Where-Object { $_ -match '^S24|^    (tid|raw|diff)|^CRASH|^  (access|round|#0)|^PIX' } | Write-Host
+    foreach ($mode in 'sweepsame', 'sweepapp') {
+        if ($mode -eq 'sweepapp' -and $i -gt 100) { continue }
+        $order = if ($i % 2) { 'base', 'head' } else { 'head', 'base' }
+        foreach ($label in $order) {
+            $a = @('--dll', $dlls[$label], '--no-gdi-check', '--threads', '8', '--rounds', '2', '--speed', $mode) + $FontArgs
+            $out = & $Tool @a
+            $code = $LASTEXITCODE
+            $key = "$mode $label"
+            Add "$key runs"
+            if ($code -ne 0) { Add "$key crash" }
+            $pix = 0
+            foreach ($l in $out) { if ($l -match '^PIXELS round (\d+) bad (\d+)') { Add "$key pixbad-round$($Matches[1])" $Matches[2]; $pix += [int]$Matches[2] } }
+            if ($pix) { Add "$key runs-with-bad-pixels" }
+            if ($code -ne 0 -or $pix) {
+                Add "$key runs-bad"
+                $shown[$key] = [int]$shown[$key] + 1
+                if ($shown[$key] -le 3 -or $label -eq 'head') {
+                    Write-Host "==== $key run $i exit $code badpixels $pix"
+                    $out | Where-Object { $_ -match '^CRASH|^  (access|round|#0)|^PIX|^FAIL' } | Write-Host
+                }
             }
         }
-        $c = $out | Where-Object { $_ -match '^S24 COUNT' } | Select-Object -Last 1
-        if ($c) { foreach ($x in [regex]::Matches($c, '(\w+) (\d+)')) { Add "$label n.$($x.Groups[1].Value)" $x.Groups[2].Value } }
     }
 }
 Write-Host "==== TOTAL"

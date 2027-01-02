@@ -5,7 +5,7 @@
 # したら、base の結果に関係なくジョブを失敗させる。base だけが失敗したときは警告（tools/t01/run-t01.ps1）。
 # ログと結果（*.tsv、*.log、summary.md、使った DLL）は Artifacts（T01-<構成>-<SHA>）に残す。
 
-name: S-24 trace (throwaway)
+name: S-24 verify (throwaway)
 
 on:
   push:
@@ -135,14 +135,6 @@ jobs:
           }
 
       # ---------- MacType 本体（base と head）。macloader は要らないので MacType だけ ----------
-      # 使い捨て: S-24 の記録を差し込む。試す直し方は、環境変数 S24_MODE で切り替える
-      - name: Instrument (throwaway)
-        shell: bash
-        run: |
-          python mactype/tools/t01/s24-instrument.py base plain
-          python mactype/tools/t01/s24-instrument.py mactype plain
-          git -C mactype diff --stat; git -C base diff --stat
-
       - name: Build MacType (head and base)
         shell: pwsh
         run: |
@@ -211,7 +203,7 @@ jobs:
           $fontArgs = if ($env:T01_FONT_ARGS) { $env:T01_FONT_ARGS.Split('|') } else { @() }
           & "$root\mactype\tools\t01\s24.ps1" -Tool "$root\out\t01\t01.exe" `
             -BaseDll $env:BASE_DLL -HeadDll $env:HEAD_DLL -OutDir "$root\out\result" -FontArgs $fontArgs `
-            -Runs 120
+            -Runs 200
           exit $LASTEXITCODE
 
       - name: Upload results

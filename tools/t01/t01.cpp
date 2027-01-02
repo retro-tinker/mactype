@@ -796,7 +796,10 @@ int wmain(int argc, wchar_t** argv)
 		Barrier bar(threads);
 		SRWLOCK lk = SRWLOCK_INIT;
 		const bool mix = speed.rfind(L"gdimix", 0) == 0;
-		const bool lockExt = speed.find(L"lock") != std::wstring::npos, lockCw = speed == L"gdimixlock2";
+		// gdiapp: 半分のスレッドはロックつきの GetTextExtentExPointW、残りはアプリ役でロックなしの GetTextExtentPoint32W
+		const bool app = speed == L"gdiapp";
+		const bool lockExt = app || speed.find(L"lock") != std::wstring::npos, lockCw = speed == L"gdimixlock2";
+		std::vector<std::vector<LONG>> appCx(threads);
 		const int nLines = (int)((g_sweepText.size() + kSweepPerLine - 1) / kSweepPerLine);
 		struct Got { int n; BOOL ok; int v[64]; int w[64]; };
 		std::vector<std::vector<Got>> got(threads, std::vector<Got>(nLines * rounds));
@@ -827,7 +830,15 @@ int wmain(int argc, wchar_t** argv)
 			for (int rd = 0; rd < rounds; ++rd) {
 				HFONT f = font();
 				HGDIOBJ of = SelectObject(c.dc, f);
-				for (int l = 0; l < nLines; ++l) measure(c.dc, l, got[t][rd * nLines + l], true);
+				for (int l = 0; l < nLines; ++l) {
+					if (app && t >= threads / 2) {
+						SIZE sz = {};
+						const size_t i0 = (size_t)l * kSweepPerLine;
+						GetTextExtentPoint32W(c.dc, g_sweepText.c_str() + i0, (int)std::min<size_t>(kSweepPerLine, g_sweepText.size() - i0), &sz);
+						appCx[t].push_back(sz.cx);
+						got[t][rd * nLines + l].n = 0; got[t][rd * nLines + l].ok = TRUE;
+					} else measure(c.dc, l, got[t][rd * nLines + l], true);
+				}
 				SelectObject(c.dc, of); DeleteObject(f);
 			}
 			c.Destroy();
@@ -860,6 +871,9 @@ int wmain(int argc, wchar_t** argv)
 			if (shown < 2 || !w) { ++shown; printf("GDI EVENT extent thread %d round %d line %d: %d char(s) wrong, first index %d width %d (0x%08X) want %d\n", t, x / nLines, x % nLines, nbad, first,
 				(int)((unsigned)g.v[first] - (unsigned)(first ? g.v[first - 1] : 0)), (unsigned)g.v[first] - (unsigned)(first ? g.v[first - 1] : 0), e.v[first] - (first ? e.v[first - 1] : 0)); }
 		}
+		int appBad = 0;
+		for (auto& v : appCx) for (size_t x = 0; x < v.size(); ++x) if (v[x] != ref[x % nLines].v[ref[x % nLines].n - 1]) ++appBad;
+		if (app) printf("GDI APP wrong GetTextExtentPoint32W %d\n", appBad);
 		printf("GDI COUNT %ls calls %d wild %d plausible %d false %d late %d cwcalls %d cwbad %d\n", speed.c_str(), calls, wild, plausible, fals, late, cwCalls, cwBad);
 		fflush(stdout);
 		ExitProcess(0);
@@ -924,10 +938,11 @@ int wmain(int argc, wchar_t** argv)
 				for (double d : draw[r]) sum += d;
 				printf("SPEED %ls round%d wall %.1f draw %.1f\n", speed.c_str(), r + 1, start[r + 1] - start[r], sum);
 			}
-		} else if (speed == L"sweepsame" || speed == L"sweepdiff") {
+		} else if (speed == L"sweepsame" || speed == L"sweepdiff" || speed == L"sweepapp") {
 			// 漢字 2400 字だけを描く（間引きで、毎周ほとんどの文字がキャッシュにない）。
 			// sweepsame: 全スレッドが同じ大きさで同時に描く（ふつうの T-01 と同じ）。sweepdiff: スレッドごとに大きさを変える
-			const bool same = speed == L"sweepsame";
+			const bool same = speed != L"sweepdiff";
+			const bool appMode = speed == L"sweepapp";   // 後ろ半分のスレッドは、描かずに GetTextExtentPoint32W で測るだけ
 			volatile LONG* adds = (volatile LONG*)GetProcAddress(GetModuleHandleW(dllPath.c_str()), "g_t01_adds");
 			Barrier bar(threads);
 			std::vector<double> draw(threads);
@@ -942,6 +957,16 @@ int wmain(int argc, wchar_t** argv)
 				for (int r = 0; r < rounds; ++r) {
 					if (same) bar.Wait();
 					if (t == 0) g_round = r;
+					if (appMode && t >= threads / 2) {
+						Canvas& cv = *cs.Get(k.w, k.h);
+						LOGFONTW lf = {};
+						lf.lfHeight = k.height; lf.lfWeight = k.weight; lf.lfCharSet = DEFAULT_CHARSET;
+						lstrcpynW(lf.lfFaceName, k.face.c_str(), LF_FACESIZE);
+						HFONT f = CreateFontIndirectW(&lf); HGDIOBJ of = SelectObject(cv.dc, f);
+						for (size_t i = 0; i < g_sweepText.size(); i += kSweepPerLine) { SIZE sz = {}; GetTextExtentPoint32W(cv.dc, g_sweepText.c_str() + i, (int)std::min<size_t>(kSweepPerLine, g_sweepText.size() - i), &sz); }
+						SelectObject(cv.dc, of); DeleteObject(f);
+						continue;
+					}
 					const Result res = DrawCase(k, *cs.Get(k.w, k.h));
 					draw[t] += res.drawMs;
 					hashes[r][t] = res.hash;
@@ -970,7 +995,7 @@ int wmain(int argc, wchar_t** argv)
 					const Canvas& cv = *cs.Get(k.w, k.h);
 					const int lineH = -k.height + 6;
 					for (int t = 0; t < threads; ++t) {
-						if (hashes[0][t] == ref) continue;
+						if (hashes[0][t] == ref || !hashes[0][t]) continue;
 						int shown = 0;
 						for (int line = 0; line * lineH + 6 < cv.h; ++line) {
 							int x0 = 1 << 30, x1 = -1, cnt = 0, ink = 0, inkRef = 0;
@@ -988,7 +1013,7 @@ int wmain(int argc, wchar_t** argv)
 				}
 				for (int r = 0; r < rounds; ++r) {
 					int bad = 0;
-					for (uint64_t h : hashes[r]) bad += h != ref;
+					for (uint64_t h : hashes[r]) bad += h && h != ref;
 					printf("PIXELS round %d bad %d of %d ref %016llx\n", r + 1, bad, threads, (unsigned long long)ref);
 				}
 			}
