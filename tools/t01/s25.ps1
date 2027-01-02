@@ -71,6 +71,16 @@ foreach ($v in $variants.Keys) {   # 設定が本当に効いているか: def �
     Write-Host "EDGEVARIANT $v differs from def in $n cases (emoji $e), emoji cases that differ from shadowL $s"
 }
 
+# 1b. プロセスで最初の描画が、回ごとに揺れるか（base だけでも起きるか）
+foreach ($v in 'def', 'ggo') {
+    $tally = @{}
+    for ($i = 1; $i -le 200; $i++) { foreach ($who in $(if ($i % 2) { 'base', 'head' } else { 'head', 'base' })) {
+        $l = [string]((& $Tool @(@('--dll', $dll["$who-$v"], '--no-gdi-check', '--speed', 'first') + $FontArgs)) | Where-Object { $_ -match '^FIRST' })
+        $tally["$who $l"] = [int]$tally["$who $l"] + 1
+    } }
+    $tally.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Host "FIRSTRUN $v $($_.Value) x $($_.Name)" }
+}
+
 # 2. おかしい lpDx
 $stat = @{}
 function Add([string]$k, [int]$n = 1) { $script:stat[$k] = [int]$script:stat[$k] + $n }
@@ -90,9 +100,7 @@ function Bad([string]$v, [string]$who, [int]$q, [string]$tag) {
     }
     return [string]($out | Where-Object { $_ -match '^BADDX \d+ returned' })
 }
-$sets = @(
-    @('def76', 'def', '', 1, 76), @('def-extra', 'def', '', 77, 300), @('shadow76', 'shadowL', '', 1, 76), @('gray76', 'graysh', '', 1, 76),
-    @('color76', 'color', 'Segoe UI Emoji', 1, 76), @('ggo76', 'ggo', '', 1, 76), @('vert76', 'def', '@MS Gothic', 1, 76), @('ggovert76', 'ggo', '@MS Gothic', 1, 76))
+$sets = @(,@('def76', 'def', '', 1, 76))
 foreach ($s in $sets) {
     $env:BADFACE = $s[2]
     foreach ($q in $s[3]..$s[4]) {

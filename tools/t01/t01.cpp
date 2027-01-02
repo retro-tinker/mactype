@@ -1029,7 +1029,7 @@ int wmain(int argc, wchar_t** argv)
 	std::vector<Result> mt(cases.size());
 
 	if (speed == L"baddx") badDx();
-	if (speed == L"edge") {
+	if (speed == L"edge" || speed == L"first") {
 		// 使い捨て（S-25）: 左右の端で文字が一部だけ見切れる場合。1px ずつずらして描き、1 回ごとに画素のハッシュを出す
 		struct EF { const wchar_t* face; bool italic; int h; const wchar_t* s[2]; };
 		const wchar_t* la = L"fWjWi"; const wchar_t* ja = L"\u6F22W\u5B57\u6F22i"; const wchar_t* em = L"\u2600\u2764\u263A\u2600i";
@@ -1050,6 +1050,26 @@ int wmain(int argc, wchar_t** argv)
 			out += line; ++total;
 			return ink;
 		};
+		if (speed == L"first") {   // プロセスで最初の 1 回と、同じものを続けて 2 回。画素が回ごとに揺れるか
+			LOGFONTW lf = {}; lf.lfHeight = -13; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, L"Segoe UI", LF_FACESIZE);
+			SelectObject(c.dc, CreateFontIndirectW(&lf));
+			std::vector<uint32_t> shot[3]; unsigned long long h[3];
+			for (int q = 0; q < 3; ++q) { draw("first", q, 0, L"Segoe UI", la, 40, 0, nullptr, nullptr); h[q] = HashCanvas(c).hash; shot[q].assign(c.bits, c.bits + W * H); }
+			int d = 0, x0 = W, x1 = -1;
+			for (int i = 0; i < W * H; ++i) if (shot[0][i] != shot[2][i]) { ++d; x0 = std::min<int>(x0, i % W); x1 = std::max<int>(x1, i % W); }
+			printf("FIRST %016llx %016llx %016llx diffpixels %d x %d..%d\n", h[0], h[1], h[2], d, x0, x1);
+			fflush(stdout); ExitProcess(0);
+		}
+		for (const EF& e : fs) {   // 2 文字。後ろの細い文字を左へ戻して、前の文字が作業用ビットマップの右端をまたぐようにする
+			LOGFONTW lf = {}; lf.lfHeight = e.h; lf.lfItalic = e.italic; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, e.face, LF_FACESIZE);
+			HFONT f = CreateFontIndirectW(&lf); HGDIOBJ of = SelectObject(c.dc, f);
+			const wchar_t* lead = wcsstr(e.face, L"Emoji") ? L"\u2600\u2764\u263A\u2B50\u26A1" : L"ABDEFHKLMNPRTUWbhkmn\u56FD\u56DE\u65E5\u76EE\u6F22\u5B57\u6A2A\u5185";
+			for (const wchar_t* q = lead; *q; ++q) for (int k = -36; k <= 4; ++k) {
+				const wchar_t two[3] = { *q, L'i', 0 }; const INT d2[2] = { k, 4 };
+				draw("cacheR", *q, k, e.face, two, 50, 0, nullptr, d2);
+			}
+			SelectObject(c.dc, of); DeleteObject(f);
+		}
 		for (const EF& e : fs) for (const wchar_t* s : e.s) {
 			if (!s) continue;
 			LOGFONTW lf = {}; lf.lfHeight = e.h; lf.lfItalic = e.italic; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, e.face, LF_FACESIZE);
