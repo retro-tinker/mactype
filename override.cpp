@@ -1118,6 +1118,35 @@ int DisplayFromDC(HDC dc) {
 	return -1;
 }
 
+// S-24 b: is there a character whose width cannot be real? 0 and negative widths (combining marks, negative spacing) are fine.
+static bool HasWildExtent(const INT* dx, UINT cb)
+{
+	for (UINT i = 0; i < cb; ++i) {
+		const __int64 w = (__int64)dx[i] - (i ? dx[i - 1] : 0);
+		if (w > 0x7FFF || w < -0x7FFF)
+			return true;
+	}
+	return false;
+}
+
+// S-24 b: measure once more, because the app may be measuring the same new characters on another thread (our lock can't stop that).
+// Returns false if the widths still can't be trusted. Huge but real widths come back the same both times, and are kept.
+static bool RemeasureExtent(HDC hdc, LPCWSTR lpString, UINT cbString, UINT fuOptions, INT* dx)
+{
+	CAutoVectorPtr<INT> again;
+	SIZE p = { 0 };
+	if (!again.Allocate(cbString))
+		return false;
+	if (!((fuOptions & ETO_GLYPH_INDEX)
+		? GetTextExtentExPointI(hdc, (LPWORD)lpString, cbString, 0, NULL, again, &p)
+		: GetTextExtentExPointW(hdc, lpString, cbString, 0, NULL, again, &p)))
+		return false;
+	if (HasWildExtent(again, cbString) && memcmp(again, dx, cbString * sizeof(INT)))
+		return false;
+	memcpy(dx, again, cbString * sizeof(INT));
+	return true;
+}
+
 extern ControlIder CID;
 // 取代Windows的ExtTextOutW
 BOOL WINAPI IMPL_ExtTextOutW(HDC hdc, int nXStart, int nYStart, UINT fuOptions, CONST RECT *lprc, LPCWSTR lpString, UINT cbString, CONST INT *SyslpDx)
@@ -1154,6 +1183,7 @@ BOOL WINAPI IMPL_ExtTextOutW(HDC hdc, int nXStart, int nYStart, UINT fuOptions, 
 	}
 
 	CAutoVectorPtr<INT> newdx;
+	bool bBadExtent = false;
 	if (!lpDx) {
 		newdx.Allocate(cbString);
 		SIZE p = { 0 };
@@ -1164,6 +1194,8 @@ BOOL WINAPI IMPL_ExtTextOutW(HDC hdc, int nXStart, int nYStart, UINT fuOptions, 
 			r = GetTextExtentExPointI(hdc, (LPWORD)lpString, cbString, 0, NULL, newdx, &p);
 		else
 			r = GetTextExtentExPointW(hdc, lpString, cbString, 0, NULL, newdx, &p);
+		if (r && HasWildExtent(newdx, cbString))
+			bBadExtent = !RemeasureExtent(hdc, lpString, cbString, fuOptions, newdx);
 		if (r) {
 			for (int i = cbString - 1; i > 0; --i) {
 				newdx[i] -= newdx[i - 1];
@@ -1174,6 +1206,8 @@ BOOL WINAPI IMPL_ExtTextOutW(HDC hdc, int nXStart, int nYStart, UINT fuOptions, 
 			newdx.Free();
 		}
 	}
+	if (bBadExtent)		// S-24 b: let GDI lay out and draw this one, without our widths
+		return ORIG_ExtTextOutW(hdc, nXStart, nYStart, fuOptions, lprc, lpString, cbString, SyslpDx);
 
 /*
 
