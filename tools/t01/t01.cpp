@@ -932,7 +932,8 @@ int wmain(int argc, wchar_t** argv)
 
 	// 使い捨て: アプリが渡す lpDx がおかしい場合（S-25 の調査）。1 プロセスで 1 通りだけ描く。--rounds が番号
 	auto badDx = [&]() {
-		const wchar_t* s = L"\u6F22\u5B57\u30C6\u30B9\u30C8ABCDE";
+		wchar_t envFace[64] = {}; GetEnvironmentVariableW(L"BADFACE", envFace, 64);
+		const wchar_t* s = wcsstr(envFace, L"Emoji") ? L"\u2600\u2764\u263A\u2600\u2764ABCDE" : L"\u6F22\u5B57\u30C6\u30B9\u30C8ABCDE";
 		const int n = 10;
 		const unsigned G[] = { 0x08000000, 0x20000000, 0x2BB02970, 0x2EC1F161, 0x3FFFFFFF, 0x51001A3D, 0x60000000, 0x7FFFFFF0 };
 		const int nG = 8, nP = 7, id = rounds - 1;
@@ -951,6 +952,16 @@ int wmain(int argc, wchar_t** argv)
 			case 6: dx[n - 1] = g; strcpy_s(name, "[last]=+G"); break;
 			}
 			printf("BADDX %d %s G=0x%08X\n", id + 1, name, (unsigned)g);
+		} else if (id >= 76) {   // S-25 の確認で足した分: 大きさ・位置・形を乱数で決める
+			unsigned x = 88172645u + id * 104729u;
+			auto rnd = [&]() { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+			for (int i = 0; i < 20; ++i) rnd();
+			const int kind = rnd() % 4, at = rnd() % (n - 1); const unsigned g = rnd();
+			if (kind == 0) { dx[at] = (int)g; dx[at + 1] = (int)(0u - g); }
+			else if (kind == 1) dx[at] = (int)g;
+			else if (kind == 2) { dx[at] = (int)g; dx[rnd() % n] = (int)(0u - g + 11); }
+			else { const unsigned h = rnd(); dx[0] = (int)g; dx[3] = (int)h; dx[7] = (int)(0u - g - h); }
+			printf("BADDX %d extra kind %d at %d G=0x%08X\n", id + 1, kind, at, g);
 		} else {   // 初期化し忘れた配列を模した乱数
 			unsigned x = 2463534242u + id * 7919u;
 			for (int i = 0; i < n; ++i) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; dx[i] = (int)x; }
@@ -960,13 +971,13 @@ int wmain(int argc, wchar_t** argv)
 		Canvas c; c.Create(800, 100);
 		for (int i = 0; i < 800 * 100; ++i) c.bits[i] = 0xFFFFFF;
 		LOGFONTW lf = {}; lf.lfHeight = -20; lf.lfCharSet = DEFAULT_CHARSET;
-		lstrcpynW(lf.lfFaceName, cases.back().face.c_str(), LF_FACESIZE);
+		lstrcpynW(lf.lfFaceName, envFace[0] ? envFace : cases.back().face.c_str(), LF_FACESIZE);
 		HFONT f = CreateFontIndirectW(&lf); SelectObject(c.dc, f);
 		SetBkMode(c.dc, TRANSPARENT);
 		const BOOL r = ExtTextOutW(c.dc, 8, 8, 0, nullptr, s, n, dx);
 		GdiFlush();
 		int ink = 0; for (int i = 0; i < 800 * 100; ++i) ink += (c.bits[i] & 0xFFFFFF) != 0xFFFFFF;
-		printf("BADDX %d returned %d ink %d\n", id + 1, r, ink);
+		printf("BADDX %d returned %d ink %d hash %016llx\n", id + 1, r, ink, (unsigned long long)HashCanvas(c).hash);
 		fflush(stdout);
 		ExitProcess(0);
 	};
@@ -1018,6 +1029,54 @@ int wmain(int argc, wchar_t** argv)
 	std::vector<Result> mt(cases.size());
 
 	if (speed == L"baddx") badDx();
+	if (speed == L"edge") {
+		// 使い捨て（S-25）: 左右の端で文字が一部だけ見切れる場合。1px ずつずらして描き、1 回ごとに画素のハッシュを出す
+		struct EF { const wchar_t* face; bool italic; int h; const wchar_t* s[2]; };
+		const wchar_t* la = L"fWjWi"; const wchar_t* ja = L"\u6F22W\u5B57\u6F22i"; const wchar_t* em = L"\u2600\u2764\u263A\u2600i";
+		const std::wstring jp = cases.back().face;
+		const EF fs[] = { { L"Segoe UI", false, -13, { la, ja } }, { L"Times New Roman", true, -24, { la, nullptr } }, { L"Arial", true, -17, { la, nullptr } },
+			{ jp.c_str(), false, -16, { la, ja } }, { L"MS Gothic", false, -13, { la, ja } }, { L"@MS Gothic", false, -16, { la, ja } }, { L"Segoe UI Emoji", false, -20, { em, nullptr } } };
+		const int W = 150, H = 40;
+		Canvas c; c.Create(W, H);
+		SetBkMode(c.dc, TRANSPARENT); SetTextColor(c.dc, RGB(20, 40, 120));
+		std::string out; int total = 0, cut = 0; char line[200];
+		auto draw = [&](const char* g, int a, int b2, const wchar_t* face, const wchar_t* s, int x, UINT opt, const RECT* rc, const INT* dx) {
+			for (int i = 0; i < W * H; ++i) c.bits[i] = 0xF0F0F0 - (i * 5 % 32) * 0x010101;
+			const std::vector<uint32_t> before(c.bits, c.bits + W * H);
+			ExtTextOutW(c.dc, x, 6, opt, rc, s, (int)wcslen(s), dx);
+			GdiFlush();
+			int ink = 0; for (int i = 0; i < W * H; ++i) ink += ((c.bits[i] ^ before[i]) & 0xFFFFFF) != 0;
+			sprintf_s(line, "EDGE %s %ls/%d %d %d ink %d hash %016llx\n", g, face, s[0], a, b2, ink, (unsigned long long)HashCanvas(c).hash);
+			out += line; ++total;
+			return ink;
+		};
+		for (const EF& e : fs) for (const wchar_t* s : e.s) {
+			if (!s) continue;
+			LOGFONTW lf = {}; lf.lfHeight = e.h; lf.lfItalic = e.italic; lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, e.face, LF_FACESIZE);
+			HFONT f = CreateFontIndirectW(&lf); HGDIOBJ of = SelectObject(c.dc, f);
+			const int n = (int)wcslen(s); SIZE z = {}; INT ext[8] = {}, dx[8];
+			GetTextExtentExPointW(c.dc, s, n, 0, nullptr, ext, &z);
+			for (int i = n - 1; i > 0; --i) ext[i] -= ext[i - 1];
+			const int full = draw("full", 0, 0, e.face, s, 40, 0, nullptr, nullptr);
+			auto count = [&](int ink) { if (ink > 0 && ink < full) ++cut; };
+			for (int x = -z.cx - 6; x <= 6; ++x) count(draw("dcL", x, 0, e.face, s, x, 0, nullptr, nullptr));                 // 画面の左端
+			for (int x = W - z.cx - 6; x <= W + 6; ++x) count(draw("dcR", x, 0, e.face, s, x, 0, nullptr, nullptr));           // 画面の右端
+			for (int l = 34; l <= 46 + z.cx; ++l) {                                                                          // 切り抜き枠の左右
+				RECT rc = { l, 0, l + 9, H };
+				count(draw("clip", l, 0, e.face, s, 40, ETO_CLIPPED, &rc, nullptr));
+				count(draw("clipo", l, 0, e.face, s, 40, ETO_CLIPPED | ETO_OPAQUE, &rc, nullptr));
+			}
+			for (int at = 0; at < n; ++at) for (int k = -75; k <= 75; ++k) {                                                 // 作業用ビットマップの端（lpDx で文字を重ねる・逆に戻す）
+				memcpy(dx, ext, sizeof(dx)); dx[at] = k;
+				draw("dx", at, k, e.face, s, 50, 0, nullptr, dx);
+			}
+			for (int k = -20; k <= 20; ++k) { for (int i = 0; i < n; ++i) dx[i] = k; draw("dxall", k, 0, e.face, s, 60, 0, nullptr, dx); }
+			SelectObject(c.dc, of); DeleteObject(f);
+		}
+		fputs(out.c_str(), stdout);
+		printf("EDGETOTAL cases %d, partly cut at the DC edge or clip box %d\n", total, cut);
+		fflush(stdout); ExitProcess(0);
+	}
 	if (speed == L"pdynull") injDraw("pdynull", false, ETO_PDY);
 	if (speed == L"inject") {
 		g_injMode = rounds % 10 - 1;

@@ -5,7 +5,7 @@
 # したら、base の結果に関係なくジョブを失敗させる。base だけが失敗したときは警告（tools/t01/run-t01.ps1）。
 # ログと結果（*.tsv、*.log、summary.md、使った DLL）は Artifacts（T01-<構成>-<SHA>）に残す。
 
-name: S-24 verify (throwaway)
+name: S-25 verify (throwaway)
 
 on:
   push:
@@ -149,7 +149,16 @@ jobs:
           $name = if ($env:PLATFORM -eq 'Win32') { 'Rel+Detours\MacType.Core.dll' } else { 'x64\Rel+Detours\MacType64.Core.dll' }
           "HEAD_DLL=$root\mactype\$name" | Add-Content $env:GITHUB_ENV
           "BASE_DLL=$root\base\$name"    | Add-Content $env:GITHUB_ENV
-          Get-FileHash "$root\mactype\$name", "$root\base\$name" | Format-Table -AutoSize
+          foreach ($m in 'mutR', 'mutL') {
+            Copy-Item "$root\mactype" "$root\$m" -Recurse
+            python "$root\mactype\tools\t01\s25-mutate.py" "$root\$m\ft.cpp" $m
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            msbuild $m\gdipp.sln /t:MacType /m /nologo /v:m "/p:Configuration=Rel+Detours" /p:Platform=$env:PLATFORM
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          "MUTR_DLL=$root\mutR\$name" | Add-Content $env:GITHUB_ENV
+          "MUTL_DLL=$root\mutL\$name" | Add-Content $env:GITHUB_ENV
+          Get-FileHash "$root\mactype\$name", "$root\base\$name", "$root\mutR\$name", "$root\mutL\$name" | Format-Table -AutoSize
 
       # ---------- テスト用 EXE ----------
       - name: Build t01.exe
@@ -201,9 +210,9 @@ jobs:
         run: |
           $root = $env:GITHUB_WORKSPACE
           $fontArgs = if ($env:T01_FONT_ARGS) { $env:T01_FONT_ARGS.Split('|') } else { @() }
-          & "$root\mactype\tools\t01\s24.ps1" -Tool "$root\out\t01\t01.exe" `
+          & "$root\mactype\tools\t01\s25.ps1" -Tool "$root\out\t01\t01.exe" `
             -BaseDll $env:BASE_DLL -HeadDll $env:HEAD_DLL -OutDir "$root\out\result" -FontArgs $fontArgs `
-            -Runs 600
+            -MutRDll $env:MUTR_DLL -MutLDll $env:MUTL_DLL
           exit $LASTEXITCODE
 
       - name: Upload results
